@@ -1,0 +1,52 @@
+[project]
+name = "softmax-analysis"
+version = "0.1.0"
+description = "Llama 3.2 3B의 softmax 확률에 FTZ(Flush-To-Zero)를 적용했을 때의 영향 분석"
+readme = "README.md"
+# 모든 PC/서버에서 같은 환경을 재현하기 위해 Python 3.11로 고정합니다(.python-version 참고).
+requires-python = "==3.11.*"
+dependencies = [
+    # 모델 로딩과 실행. torch는 아래 [tool.uv.sources]에서 CUDA 빌드로 지정합니다.
+    # 모든 운영체제에서 같은 버전을 쓰도록 고정합니다. (CUDA 12.6 저장소의 최신 버전이 2.14.1)
+    "torch==2.14.1",
+    "transformers>=4.56.2,<4.58",
+    "accelerate>=1.4,<2.0",
+    # 데이터셋 로딩 (data.py)
+    "datasets>=3.0,<5.0",
+    # 모델 다운로드와 체크포인트
+    "huggingface-hub>=0.34,<1.0",
+    "safetensors>=0.4.5,<1.0",
+    # config.yaml 읽기 (eval_ftz_perplexity.py)
+    "pyyaml>=6.0,<7.0",
+    # 미세조정(LoRA/QLoRA)과 학습 로그용. 현재 분석 코드는 사용하지 않습니다.
+    "peft>=0.17,<0.19",
+    "trl>=0.23,<0.24",
+    # bitsandbytes는 CUDA용 양자화 라이브러리라 macOS용 0.48 빌드가 없어 Linux·Windows에서만 설치합니다.
+    "bitsandbytes>=0.48,<0.49; sys_platform != 'darwin'",
+    "tensorboard>=2.18,<3.0",
+]
+
+[tool.uv]
+# 설치할 패키지가 아니라 스크립트 모음이므로 프로젝트 자체는 빌드하지 않습니다.
+package = false
+# uv.lock은 이 세 운영체제(64비트)용 설치 목록을 모두 담습니다.
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+
+# PyTorch CUDA 12.6 빌드 저장소. explicit = true 이므로 torch 외의 패키지는 여기서 받지 않습니다.
+# H100(Hopper)을 지원합니다. NVIDIA 드라이버 560 이상 권장(525 이상이면 CUDA 12 호환 모드로 동작).
+# CUDA 12.6을 고른 이유: 오래된 서버 드라이버에서도 돌아가며, cu128 저장소는 torch 2.11에서 멈춰 있고
+# 최신 torch(2.15)가 있는 cu132는 드라이버 580 이상을 요구합니다.
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[tool.uv.sources]
+# Linux·Windows는 CUDA 빌드, macOS는 CUDA가 없으므로 PyPI의 기본 빌드(Apple GPU/MPS)를 받습니다.
+torch = [
+    { index = "pytorch-cu126", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
