@@ -226,3 +226,68 @@ AI 언어모델(Llama 3.2 3B)은 다음 단어를 고를 때 약 12만 8천 개�
 | `device_utils.py` | GPU를 자동으로 찾아 쓰도록 장치를 고름 |
 | `config.yaml` | 실험 설정 (모델, 장치, 채점 규모 등) |
 | `pyproject.toml`, `uv.lock` | 실행 환경 정의와, 정확한 패키지 버전 고정 |
+
+---
+
+## 처음 실행할 때 필요한 명령 모음 (GPU 서버 기준, 위에서부터 차례로)
+
+SSH로 접속한 Linux GPU 서버(Docker 컨테이너 포함)에서 처음부터 채점까지 가는 순서입니다. 각 단계의 자세한 설명은 위의 0~5단계를, tmux 사용법은 `Tmux_Guide.md`를 참고하세요. `root` 계정이 아니면 `apt-get` 앞에 `sudo`를 붙입니다.
+
+```bash
+# 1. 서버 확인: x86_64와 GPU가 보여야 함
+uname -m
+nvidia-smi
+
+# 2. 기본 도구 설치
+apt-get update && apt-get install -y git curl tmux
+
+# 3. 코드 받기 (작업 폴더는 서버에 맞게)
+cd ~/workspace
+git clone https://github.com/kda5337/SoftMax_Analysis.git
+cd SoftMax_Analysis
+
+# 4. uv 설치 후 지금 터미널에 바로 적용
+curl -LsSf https://astral.sh/uv/install.sh | sh
+source $HOME/.local/bin/env
+uv --version
+
+# 5. 실행 환경 설치 (Python 3.11 + CUDA 12.6용 PyTorch, 처음엔 몇 분 걸림)
+uv sync --locked
+
+# 6. GPU 인식 확인: "2.14.1+cu126 | CUDA 12.6 | GPU True <GPU 이름>"이면 정상
+uv run python -c "import torch; print(torch.__version__, '| CUDA', torch.version.cuda, '| GPU', torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')"
+
+# 7. Hugging Face 저장 폴더 준비
+#    서버에 따라 ~/.cache/huggingface가 다른 폴더로의 연결(링크)로 되어 있는데,
+#    연결된 폴더가 없으면 로그인이 FileExistsError로 실패합니다. 아래 줄이 그 폴더를 만들어 줍니다.
+ls -la ~/.cache/ | grep huggingface
+mkdir -p "$(readlink -m ~/.cache/huggingface)"
+
+# 8. Hugging Face 로그인 (Llama 3.2 승인을 받은 계정의 토큰)
+uv run hf auth login
+uv run hf auth whoami
+
+# 9. Llama 접근 확인: "접근 OK"가 나와야 함 (403/gated 오류면 승인 또는 토큰 권한 확인)
+uv run python -c "from transformers import AutoConfig; AutoConfig.from_pretrained('meta-llama/Llama-3.2-3B'); print('접근 OK')"
+
+# 10. 시험지: dataset/prepared_data.json이 저장소에 들어 있으므로 보통 건너뜀
+ls dataset/prepared_data.json || uv run data.py
+
+# 11. tmux 안에서 짧게 확인 실행 (첫 2,048개, 모델 약 6GB를 처음 한 번 내려받음)
+bash tmux_ftz.sh start --eval-token-counts 2048
+#     빠져나오기(채점은 계속): Ctrl+B를 누르고 손을 뗀 뒤 D
+#     다시 들어가기:
+bash tmux_ftz.sh attach
+
+# 12. 전체 채점 (2K~32K)
+bash tmux_ftz.sh start
+
+# 13. 결과 확인
+ls -t results/
+cat results/<가장 최근 폴더>/summary.json
+```
+
+결과를 내 PC로 가져오려면 내 PC의 PowerShell에서 실행합니다. `gpu-docker`는 `~/.ssh/config`에 적은 서버 이름입니다.
+```powershell
+scp -r gpu-docker:~/workspace/SoftMax_Analysis/results ./results_server
+```

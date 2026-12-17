@@ -24,6 +24,7 @@ dependencies = [
     # bitsandbytes는 CUDA용 양자화 라이브러리라 macOS용 0.48 빌드가 없어 Linux·Windows에서만 설치합니다.
     "bitsandbytes>=0.48,<0.49; sys_platform != 'darwin'",
     "tensorboard>=2.18,<3.0",
+    "matplotlib>=3.11.2",
 ]
 
 [tool.uv]
