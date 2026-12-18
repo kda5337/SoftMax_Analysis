@@ -1,15 +1,3 @@
-"""Llama 3.2 3B의 실제 가중치를 로드하고 파라미터를 확인합니다.
-
-준비: uv sync && uv run hf auth login (For_Anyone_New.md 참고)
-실행: uv run inspect_llamma_parameters.py
-예시: uv run inspect_llamma_parameters.py --filter layers.0 --values 8
-
-Hugging Face에서 모델 접근 승인을 먼저 받아야 합니다.
-최초 실행 시 수 GB의 가중치를 다운로드합니다. GPU가 탐지되면 GPU에, 없으면 CPU에
-로딩합니다(CPU는 충분한 RAM 필요). --device로 직접 지정할 수 있습니다.
-학습이나 LoRA 적용은 수행하지 않습니다.
-"""
-
 import argparse
 
 from device_utils import DEVICE_CHOICES, resolve_device
@@ -32,7 +20,6 @@ def parse_args():
 
 
 def show_parameters(model, name_filter="", value_count=5):
-    """동일한 Parameter 객체가 공유되면 한 번만 집계합니다."""
     total = trainable = storage_bytes = matched = 0
     print("\n이름 | shape | dtype | device | requires_grad | 원소 수")
     print("-" * 110)
@@ -47,7 +34,6 @@ def show_parameters(model, name_filter="", value_count=5):
         print(f"{name} | {tuple(parameter.shape)} | {parameter.dtype} | "
               f"{parameter.device} | {parameter.requires_grad} | {count:,}")
         if value_count:
-            # 전체 텐서를 복사하지 않고 앞부분만 CPU로 가져옵니다.
             values = parameter.detach().reshape(-1)[:value_count].float().cpu().tolist()
             print(f"  실제 값 (앞 {len(values)}개): {values}")
 
@@ -70,14 +56,13 @@ def main():
     args.device = resolve_device(args.device, strict=True)
 
     print(f"모델 로딩: {args.model} (device={args.device}, dtype={args.dtype})", flush=True)
-    # hf auth login으로 저장한 인증 정보 또는 HF_TOKEN 환경변수를 자동 사용합니다.
     model = AutoModelForCausalLM.from_pretrained(
         args.model,
         dtype=args.dtype,
         device_map={"": args.device},
         low_cpu_mem_usage=True,
     )
-    model.eval()  # eval()은 requires_grad를 False로 변경하지 않습니다.
+    model.eval()
     config = model.config
     print(f"\n모델 유형: {config.model_type}")
     print(f"레이어 수: {config.num_hidden_layers}")

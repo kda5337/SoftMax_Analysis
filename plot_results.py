@@ -1,12 +1,3 @@
-# 역할: eval_ftz_perplexity.py가 만든 결과 폴더(results/<실행시각>/)를 읽어 논문용 그림을 만듭니다.
-#       채점은 다시 하지 않고, 저장된 파일만 읽습니다.
-# 실행: uv run plot_results.py                                  # 가장 최근 결과 폴더
-#       uv run plot_results.py results/20261217_013000          # 특정 결과 폴더
-#       uv run plot_results.py --formats png pdf                # PDF도 함께 저장
-# 저장: <결과 폴더>/figures/ 에 그림 파일과 그림 설명(index.md)
-# 그림 안의 글자는 한글 글꼴이 없는 서버에서도 깨지지 않도록 영어로 적습니다.
-"""채점 결과를 그림으로 그립니다."""
-
 from __future__ import annotations
 
 import argparse
@@ -16,7 +7,7 @@ from pathlib import Path
 
 import matplotlib
 
-matplotlib.use("Agg")  # 화면 없는 서버에서도 파일로 저장
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
 import numpy as np
@@ -42,8 +33,7 @@ CAPTIONS = {
     "fig11_windows": "창별 소요 시간과 채점한 정답 수.",
     "fig12_nucleus": "top-p 후보 수 분포와 정답이 후보 안에 들어간 비율(FTZ 끔 vs 두 번 FTZ). --nucleus-top-p로 실행했을 때만 생성.",
     "fig13_per_token_histogram": "정답별 e_i 크기 분포(가로: 정답 위치, 세로: 2의 거듭제곱 구간, 색: 후보 수의 로그). --per-token-histogram으로 실행했을 때만 생성.",
-    "fig14_cases": "정답이 0이 된 대표 사례의 FTZ 끔 상위 후보 확률과 정답 확률. --dump-cases로 실행했을 때만 생성.",
-}
+    "fig14_cases": "정답이 0이 된 대표 사례의 FTZ 끔 상위 후보 확률과 정답 확률. --dump-cases로 실행했을 때만 생성.",}
 
 
 def parse_args() -> argparse.Namespace:
@@ -87,7 +77,6 @@ def log_bins(values, n=60):
 
 
 def plain(text) -> str:
-    """토큰 글자를 그림 제목에 안전하게 넣기 ($는 수식 기호로 해석되므로 이스케이프)."""
     return repr(str(text))[1:-1].replace("$", r"\$")
 
 
@@ -372,7 +361,7 @@ def fig_per_token(run: Path, hist):
     if not path.exists():
         return None
     data = np.load(path)
-    rows = data["float16"]  # [정답 수, bins + 1], 마지막 열은 0인 값의 개수
+    rows = data["float16"]
     order = np.argsort(data["position"])
     rows = rows[order]
     fsb = hist["dtypes"]["float16"]["first_subnormal_bin"]

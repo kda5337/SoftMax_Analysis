@@ -1,13 +1,3 @@
-"""실행 장치(GPU/CPU)와 모델 자료형을 고르는 공통 도우미.
-
-규칙
-- "auto": CUDA GPU가 탐지되면 cuda, 아니면 cpu.
-- 명령줄에서 직접 "cuda"를 지정했는데 GPU가 없으면 오류로 멈춥니다(의도와 다른 실행 방지).
-- config.yaml 등 기본값으로 들어온 "cuda"는 선호로 보고, GPU가 없으면 경고 후 cpu로 전환합니다.
-- cpu에서 float16 가중치는 매우 느리거나 일부 연산이 지원되지 않으므로, 기본값에서 온
-  float16은 cpu 전환 시 float32로 바꿉니다. 명령줄에서 직접 지정한 값은 그대로 둡니다.
-"""
-
 from __future__ import annotations
 
 DEVICE_CHOICES = ("auto", "cuda", "cpu")
