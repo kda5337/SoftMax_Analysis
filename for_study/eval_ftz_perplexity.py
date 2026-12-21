@@ -4,11 +4,14 @@
 # 하는 일
 #   1. 설정과 시험지(prepared_data.json)를 읽는다.          → eval_setup.py
 #   2. 모델을 한 번 불러온다.                               → load_model()
-#   3. 시험지를 창(window)으로 나누고, 창마다 모델을 1번 실행해
-#      원점수(logits)를 얻는다.                             → run_windows()
-#   4. 같은 logits로 FTZ 끔/켬 확률을 만들어 채점한다.     → eval_scoring.py
-#   5. 결과를 화면에 출력하고 파일로 저장한다.              → eval_outputs.py
+#   3. 시험지 전체를 --segment-size N개씩 구간으로 자르고, 구간마다
+#      창(window)을 만든다.                                 → data.py iter_segment_windows()
+#   4. 창마다 모델을 1번 실행해 원점수(logits)를 얻는다.    → run_windows()
+#   5. 같은 logits로 FTZ 끔/켬 확률을 만들어 채점한다.     → eval_scoring.py
+#   6. 구간별 PPL과 그 통계를 화면에 출력하고 파일로 저장한다. → eval_outputs.py
 #
+# 실행 1번에 구간 크기 N 하나만 채점한다. N마다 모델 입력(창)이 달라지기 때문이다.
+# 2K~32K를 모두 돌리려면 run_segments.sh가 N을 바꿔 가며 5번 실행한다.
 # 이 파일은 순서를 조립만 하고, 실제 계산은 다른 세 파일에 있다.
 # ============================================================================
 from __future__ import annotations
@@ -21,7 +24,7 @@ from eval_scoring import BASE, PROB_DTYPE, histogram_layout, score_rows, summari
 from eval_outputs import print_report, save_results
 from transformers import AutoModelForCausalLM
 from e_i_and_p_i import exp_and_post_ftz_softmax
-from data import iter_eval_windows
+from data import iter_segment_windows
 
 import heapq
 import time
@@ -44,9 +47,10 @@ class ScoreParts:
     hist_total: dict = field(default_factory=dict)  # e_i 크기 구간별 개수의 누적 합 (전체 히스토그램)
     hist_rows: dict = field(default_factory=dict)   # 정답 위치마다의 히스토그램 (옵션)
     positions: list = field(default_factory=list)   # 정답 토큰의 문서 안 위치 (창마다 1개 텐서)
+    segments: list = field(default_factory=list)    # 각 정답이 속한 구간 번호 (구간별 PPL 집계에 씀)
     targets: list = field(default_factory=list)     # 정답 토큰 ID
     windows_of: list = field(default_factory=list)  # 각 정답이 몇 번째 창에서 채점됐는지
-    context: list = field(default_factory=list)     # 각 정답 앞에 모델이 본 토큰 수 (창 안에서의 위치)
+    context: list = field(default_factory=list)     # 각 정답 앞에 모델이 본 토큰 수 = 정답 위치 - 창 시작 위치
     window_rows: list = field(default_factory=list) # 창 1개당 요약 1줄 → windows.csv
     cases: list = field(default_factory=list)       # FTZ로 정답이 0이 된 사례 (heap, 옵션)
     seconds: float = 0.0                            # 전체 창 처리 시간
@@ -62,15 +66,17 @@ class ScoreParts:
         for k, v in hist_rows.items():
             self.hist_rows.setdefault(k, []).append(v.cpu())
 
-    # 모든 조각을 이어 붙여 (positions, nll, cols)로 돌려준다.
+    # 모든 조각을 이어 붙여 (positions, segments, nll, cols)로 돌려준다.
     # 각 정답은 정확히 한 번씩, 총 expected개 채점되어야 한다 → 아니면 중단.
+    # (expected = 전체 토큰 수 - 구간 수. 구간마다 첫 토큰은 채점하지 않기 때문)
     def finish(self, expected: int):
         positions = torch.cat(self.positions)
         if positions.unique().numel() != positions.numel() or positions.numel() != expected:
             raise RuntimeError("정답 위치가 중복되었거나 누락되었습니다.")
+        segments = torch.cat(self.segments)
         nll = {k: torch.cat(v) for k, v in self.nll.items()}
         cols = {k: torch.cat(v) for k, v in self.cols.items()}
-        return positions, nll, cols
+        return positions, segments, nll, cols
 
 
 # ----------------------------------------------------------------------------
@@ -121,9 +127,11 @@ def collect_cases(cases, limit, number, logits, targets, positions, nll, cols, t
 # ----------------------------------------------------------------------------
 # run_windows : 채점의 본체. 창마다 모델을 1번 실행하고 채점 결과를 모은다.
 #
-#   창(window) 구조 (data.py의 iter_eval_windows가 만든다)
+#   창(window) 구조 (data.py의 iter_segment_windows가 구간마다 만든다)
 #     - 창 길이 최대 2048 토큰, 다음 창은 512 토큰씩 밀린다.
 #     - 창 끝쪽의 "새 정답"만 채점한다 (scored개). 앞부분은 문맥으로만 쓰인다.
+#       예) 입력 512~2559(2048개) → 채점 2048~2559(512개), 512~2047(1536개)은 문맥
+#     - 창은 구간 밖으로 나가지 않는다. 다음 구간의 첫 창은 그 구간 시작부터 다시 시작.
 #     - 창끼리는 KV cache를 넘기지 않는다. 창마다 독립적으로 forward 1번.
 # ----------------------------------------------------------------------------
 def run_windows(model, windows, args, layouts) -> ScoreParts:
@@ -159,18 +167,19 @@ def run_windows(model, windows, args, layouts) -> ScoreParts:
 
             # 정답별 부가 정보 (나중에 tokens.parquet의 열이 된다)
             parts.positions.append(positions.cpu())
+            parts.segments.append(torch.full((scored,), window.segment, dtype=torch.int64))  # 이 창의 구간 번호
             parts.targets.append(targets.cpu())
             parts.windows_of.append(torch.full((scored,), number - 1, dtype=torch.int64))
             parts.context.append((positions - window.start).cpu())
             if args.device == "cuda":
                 torch.cuda.synchronize()   # GPU 작업이 끝날 때까지 기다려야 시간이 정확하다
             # 창 1개 요약 → windows.csv의 한 줄
-            parts.window_rows.append({"window": number - 1, "start": window.start,
+            parts.window_rows.append({"window": number - 1, "segment": window.segment, "start": window.start,
                                       "end": window.start + len(window.input_ids),
                                       "first_target": int(positions[0]), "last_target": int(positions[-1]),
                                       "scored": scored, "seconds": time.perf_counter() - window_started})
             elapsed = time.perf_counter() - started
-            print(f"윈도 {number}/{len(windows)} 채점 {scored}개 "
+            print(f"N={args.segment_size} 구간 {window.segment} 윈도 {number}/{len(windows)} 채점 {scored}개 "
                   f"({elapsed:.0f}s, 남은 예상 {elapsed / number * (len(windows) - number):.0f}s)", flush=True)
     parts.seconds = time.perf_counter() - started
     return parts
@@ -178,7 +187,7 @@ def run_windows(model, windows, args, layouts) -> ScoreParts:
 
 # ----------------------------------------------------------------------------
 # main : 전체 순서
-#   준비 → 모델 로드 → 창 만들기 → 창별 채점 → 이어 붙이기 → PPL 계산 → 출력·저장
+#   준비 → 모델 로드 → 구간·창 만들기 → 창별 채점 → 이어 붙이기 → 구간별 PPL → 출력·저장
 # ----------------------------------------------------------------------------
 def main() -> None:
     # 1) 준비: 설정 읽기, 장치/정밀도 결정, 시험지 검증
@@ -188,7 +197,6 @@ def main() -> None:
     args.dtype = resolve_dtype(args.dtype, args.device, from_default=args.dtype_from_default)
     torch.manual_seed(args.seed)
     ids, meta = load_prepared(args.data, args)
-    counts = sorted(set(args.eval_token_counts))   # 채점 규모 N 목록 (예: 2048, 4096, ...)
     notes = config_warnings(args)
     for note in notes:
         print(f"[주의] {note}")
@@ -200,19 +208,23 @@ def main() -> None:
     # 2) 모델 로드와 창 목록 만들기
     model = load_model(args, ids)
     layouts = {PROB_DTYPE: histogram_layout(PROB_DTYPE)}
-    # 가장 큰 N 하나로 창을 만든다. 작은 N의 결과는 나중에 "위치 ≤ N"만 골라서 계산한다.
-    windows = list(iter_eval_windows(ids, eval_tokens=counts[-1],
-                                     context_length=args.context_length, stride=args.stride))
+    # 전체 토큰을 N개씩 구간으로 자르고, 구간마다 독립적으로 창을 만든다.
+    # 예) N=4096 → 0번 구간(토큰 0~4095)의 창 5개, 1번 구간(4096~8191)의 창 5개, ...
+    windows = list(iter_segment_windows(ids, segment_size=args.segment_size,
+                                        context_length=args.context_length, stride=args.stride))
+    expected = sum(w.scored_tokens for w in windows)    # 채점할 정답 수 = 전체 토큰 - 구간 수
+    print(f"구간 크기 N={args.segment_size:,}: 구간 {len({w.segment for w in windows})}개, "
+          f"정답 {expected:,}개, 창 {len(windows)}개", flush=True)
 
     # 3) 창별 모델 실행 + 채점
     parts = run_windows(model, windows, args, layouts)
 
-    # 4) 결과 정리 → 규모별 PPL → 출력·저장
-    positions, nll, cols = parts.finish(counts[-1])
-    table = summarize(nll, cols, positions, counts)
+    # 4) 결과 정리 → 구간별 PPL과 통계 → 출력·저장
+    positions, segments, nll, cols = parts.finish(expected)
+    table = summarize(nll, cols, positions, segments, args.segment_size)
     print_report(table, list(nll))
-    save_results(output_dir, args, model, meta, ids, notes, counts, len(windows),
-                 layouts, table, parts, positions, nll, cols, started_at)
+    save_results(output_dir, args, model, meta, ids, notes, len(windows),
+                 layouts, table, parts, positions, segments, nll, cols, started_at)
 
 if __name__ == "__main__":
     main()

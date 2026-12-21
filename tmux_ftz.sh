@@ -3,8 +3,11 @@
 #       SSH 연결이 끊겨도 채점은 계속되며, 화면 출력은 logs/ 폴더에도 저장됩니다.
 #
 # 사용법 (프로젝트 폴더에서):
-#   bash tmux_ftz.sh start [채점 옵션...]   세션을 만들어 채점을 시작하고 그 화면으로 들어감
-#                                          예) bash tmux_ftz.sh start --eval-token-counts 2048
+#   bash tmux_ftz.sh start-all [채점 옵션...]  모든 구간 크기(2K~32K)를 차례로 채점(run_segments.sh) + 비교
+#                                          예) bash tmux_ftz.sh start-all --data dataset_full/prepared_data.json
+#                                          일부만: SIZES="2048 4096" bash tmux_ftz.sh start-all --data ...
+#   bash tmux_ftz.sh start [채점 옵션...]   구간 크기 하나만 채점
+#                                          예) bash tmux_ftz.sh start --segment-size 2048 --data dataset_full/prepared_data.json
 #   bash tmux_ftz.sh attach                 실행 중이거나 끝난 세션 화면으로 다시 들어감
 #   bash tmux_ftz.sh status                 세션이 있는지, 최근 로그 마지막 줄, GPU 사용 현황
 #   bash tmux_ftz.sh log                    최근 로그를 실시간으로 보기 (Ctrl+C로 보기만 종료)
@@ -44,7 +47,8 @@ enter_session() {
 }
 
 case "${1:-}" in
-    start)
+    start|start-all)
+        mode="$1"
         shift
         need_tmux
         if has_session; then
@@ -59,10 +63,19 @@ case "${1:-}" in
         if [ "$#" -gt 0 ]; then
             args="$(printf '%q ' "$@")"   # 옵션 안의 공백·특수문자를 안전하게 전달
         fi
+        if [ "$mode" = "start-all" ]; then
+            # SIZES·STAMP 환경 변수를 세션 안의 명령에도 넘깁니다.
+            env_prefix=""
+            if [ -n "${SIZES:-}" ]; then env_prefix+="SIZES=$(printf '%q' "$SIZES") "; fi
+            if [ -n "${STAMP:-}" ]; then env_prefix+="STAMP=$(printf '%q' "$STAMP") "; fi
+            command="${env_prefix}bash run_segments.sh $args"
+        else
+            command="uv run eval_ftz_perplexity.py $args"
+        fi
         # bash를 띄우고 그 안에서 명령을 입력하므로, 채점이 끝나도 화면과 세션이 남습니다.
         tmux new-session -d -s "$SESSION" -c "$ROOT" bash
         tmux send-keys -t "=$SESSION" \
-            "uv run eval_ftz_perplexity.py $args 2>&1 | tee $(printf '%q' "$log"); echo; echo \"[끝] 종료 코드 \${PIPESTATUS[0]} (0이면 정상). 로그: $(printf '%q' "$log")\"" C-m
+            "$command 2>&1 | tee $(printf '%q' "$log"); echo; echo \"[끝] 종료 코드 \${PIPESTATUS[0]} (0이면 정상). 로그: $(printf '%q' "$log")\"" C-m
         echo "세션 '$SESSION'에서 채점을 시작했습니다."
         echo "  로그 파일: $log"
         echo "  빠져나오기: Ctrl+B 누르고 D  /  다시 들어가기: bash tmux_ftz.sh attach"
@@ -129,7 +142,7 @@ case "${1:-}" in
         fi
         ;;
     *)
-        sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+        sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
         exit 1
         ;;
 esac

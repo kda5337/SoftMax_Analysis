@@ -87,8 +87,7 @@ def select_next_token(logits, *, probability_dtype=torch.float16,
     removed = (probabilities > 0) & (weights == 0)
     statistics = {
         "flushed_count": removed.sum(dim=-1),
-        "removed_mass": probabilities.to(torch.float64).masked_fill(~removed, 0).sum(dim=-1),
-    }
+        "removed_mass": probabilities.to(torch.float64).masked_fill(~removed, 0).sum(dim=-1),}
     sampling_probs = top_p_probabilities(weights, top_p)
     token = torch.multinomial(sampling_probs, num_samples=1, generator=generator)
     return token, statistics

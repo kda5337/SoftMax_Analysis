@@ -10,10 +10,13 @@
 # 점수
 #   NLL = -log p(정답)        : 정답 확률이 낮을수록 크다. p=0이면 무한대(inf).
 #   PPL = exp(NLL 평균)        : 낮을수록 좋다. inf가 하나라도 있으면 PPL도 inf.
+#   구간 PPL = exp(구간 NLL 합 / 구간의 실제 정답 수)
 #
 # 함수
 #   score_rows()       : logits 여러 행 → 조건별 NLL + 정답별 보조 기록 + 히스토그램
-#   summarize()        : 모든 정답의 NLL → 규모 N별 PPL과 FTZ 통계 표
+#   summarize()        : 모든 정답의 NLL → 구간별 PPL 목록 + 구간 PPL 통계 + 전체 PPL
+#   segment_stats()    : 정답 묶음 하나(구간 또는 전체)의 PPL과 FTZ 통계
+#   aggregate() / describe() : 구간 PPL들의 평균·표준편차·최소·최대·무게 평균
 #   nucleus_columns()  : (옵션) top-p 후보 수와 정답 포함 여부
 #   histogram_layout() / probability_bins() : 값 크기를 2의 거듭제곱 구간으로 세기
 # ============================================================================
@@ -150,45 +153,115 @@ def score_rows(logits, targets, args, layouts):
 
 
 # ----------------------------------------------------------------------------
-# summarize : 규모 N마다 결과 표 한 줄을 만든다 (summary.json의 results).
-#   - 위치 ≤ N인 정답만 골라 계산한다 (창은 가장 큰 N으로 한 번만 돌렸기 때문).
-#   - PPL = exp(NLL 합 / N). NLL에 inf가 있으면 PPL은 None(= 무한대)으로 저장.
+# segment_stats : sel(True인 정답들)로 고른 묶음 하나의 결과 한 줄.
+#   구간 하나에도, 전체(모든 정답)에도 같은 함수를 쓴다.
+#   - PPL = exp(NLL 합 / 실제 정답 수 count).
+#     ※ 분모를 N이 아니라 count로 쓰는 이유: 마지막 남는 구간은 정답이 N-1개보다 적다.
+#       N으로 나누면 없는 정답을 NLL 0(확률 1)으로 채운 셈이 되어 PPL이 터무니없이 작아진다.
+#   - NLL에 inf가 있으면 PPL은 None(= 무한대)으로 저장.
+#   - ppl_finite: 두 조건 모두 NLL이 유한한 정답만으로 계산한 PPL.
+#     FTZ로 정답이 0이 된 정답이 구간에 하나만 있어도 FTZ PPL이 inf가 되므로,
+#     그런 정답을 빼고도 비교할 수 있게 따로 계산한다.
 #   - ftz 항목: 정답 1개당 평균 몇 개가 지워졌는지, 확률을 얼마나 잃었는지,
 #     정답 자체가 0이 된 경우가 몇 번인지(1차/2차 구분).
 # ----------------------------------------------------------------------------
-def summarize(nll, cols, positions, counts):
-    table = []
-    for n in counts:
-        sel = positions <= n
-        row = {"eval_tokens": n, "scored": int(sel.sum())}
-        for label, values in nll.items():
-            part = values[sel]
-            total = part.sum().item()
-            finite = math.isfinite(total)
-            row[f"ppl[{label}]"] = math.exp(total / n) if finite else None
-            row[f"nll_sum[{label}]"] = total if finite else None
-            row[f"infinite_nll_tokens[{label}]"] = int((~torch.isfinite(part)).sum())
-        diff = nll[FTZ][sel] - nll[BASE][sel]   # FTZ로 NLL이 얼마나 변했는지 (정답별)
-        finite = torch.isfinite(diff)
-        removed = cols["removed_mass_total"][sel]
-        stage = cols["target_flushed_stage"][sel]
+def segment_stats(nll, cols, sel):
+    count = int(sel.sum())                                            # 이 묶음의 실제 정답 수
+    both = torch.isfinite(nll[BASE]) & torch.isfinite(nll[FTZ])       # 두 조건 모두 유한한 정답
+    row = {"scored": count, "finite_shared_tokens": int((sel & both).sum())}
+    for label, values in nll.items():
+        part = values[sel]
+        total = part.sum().item()
+        finite = math.isfinite(total)
+        row[f"ppl[{label}]"] = math.exp(total / count) if finite else None
+        row[f"nll_sum[{label}]"] = total if finite else None
+        row[f"infinite_nll_tokens[{label}]"] = int((~torch.isfinite(part)).sum())
+        shared = values[sel & both]
+        row[f"ppl_finite[{label}]"] = math.exp(shared.mean().item()) if shared.numel() else None
+    diff = nll[FTZ][sel] - nll[BASE][sel]   # FTZ로 NLL이 얼마나 변했는지 (정답별)
+    finite = torch.isfinite(diff)
+    removed = cols["removed_mass_total"][sel]
+    stage = cols["target_flushed_stage"][sel]
 
-        def mean(key):
-            return cols[key][sel].double().mean().item()
+    def mean(key):
+        return cols[key][sel].double().mean().item()
 
-        row["ftz"] = {
-            "mean_zeros_before_ftz_per_token": mean("zeros_before_ftz"),
-            "mean_stage1_flushed_per_token": mean("stage1_flushed_count"),
-            "mean_stage1_removed_exp_sum": mean("stage1_removed_exp_sum"),
-            "mean_stage2_flushed_per_token": mean("stage2_flushed_count"),
-            "mean_stage2_removed_mass": mean("stage2_removed_mass"),
-            "mean_zeros_after_division_per_token": mean("zeros_after_division"),
-            "mean_removed_mass_total": removed.mean().item(),
-            "max_removed_mass_total": removed.max().item(),
-            "target_flushed_tokens": int(cols["target_flushed"][sel].sum()),
-            "target_flushed_stage1": int((stage == 1).sum()),
-            "target_flushed_stage2": int((stage == 2).sum()),
-            "sum_overflow_tokens": int(cols["sum_overflow"][sel].sum()),
-            "max_abs_nll_change_finite": diff[finite].abs().max().item() if finite.any() else None,}
-        table.append(row)
-    return table
+    row["ftz"] = {
+        "mean_zeros_before_ftz_per_token": mean("zeros_before_ftz"),
+        "mean_stage1_flushed_per_token": mean("stage1_flushed_count"),
+        "mean_stage1_removed_exp_sum": mean("stage1_removed_exp_sum"),
+        "mean_stage2_flushed_per_token": mean("stage2_flushed_count"),
+        "mean_stage2_removed_mass": mean("stage2_removed_mass"),
+        "mean_zeros_after_division_per_token": mean("zeros_after_division"),
+        "mean_removed_mass_total": removed.mean().item(),
+        "max_removed_mass_total": removed.max().item(),
+        "target_flushed_tokens": int(cols["target_flushed"][sel].sum()),
+        "target_flushed_stage1": int((stage == 1).sum()),
+        "target_flushed_stage2": int((stage == 2).sum()),
+        "sum_overflow_tokens": int(cols["sum_overflow"][sel].sum()),
+        "max_abs_nll_change_finite": diff[finite].abs().max().item() if finite.any() else None,}
+    return row
+
+
+# ----------------------------------------------------------------------------
+# describe : (값, 정답 수) 목록을 요약한다.
+#   std           : 표본 표준편차 (n-1로 나눔). 값이 1개뿐이면 None
+#   weighted_mean : 정답 수 무게 평균 = Σ(정답 수 × 값) / Σ(정답 수)
+#                   정답이 적은 마지막 구간(예: N=2K에서 307개)의 영향을 줄여서 본다.
+#                   단순 평균(mean)과 많이 다르면 작은 구간이 평균을 흔들고 있다는 뜻.
+# ----------------------------------------------------------------------------
+def describe(pairs):
+    if not pairs:
+        return None
+    v = torch.tensor([p for p, _ in pairs], dtype=torch.float64)
+    w = torch.tensor([c for _, c in pairs], dtype=torch.float64)
+    return {"count": len(pairs), "mean": v.mean().item(),
+            "std": v.std().item() if len(pairs) > 1 else None,
+            "min": v.min().item(), "max": v.max().item(),
+            "weighted_mean": ((v * w).sum() / w.sum()).item(),}
+
+
+# ----------------------------------------------------------------------------
+# aggregate : 구간 크기 N 하나의 구간 결과 목록을 요약한다.
+#   - full_segments: 꽉 찬 구간 수. 구간 첫 토큰은 채점하지 않으므로 꽉 찬 구간의 정답은 N-1개.
+#   - ppl / ppl_finite 각각, FTZ 끔/켬 각각의 구간 PPL 통계
+#     (PPL이 None(무한대)인 구간은 평균에서 빼고 *_none_segments에 개수만 기록)
+#   - *_diff: 같은 구간끼리 짝지은 차이 (FTZ 켬 - 끔)의 통계.
+#     두 평균을 그냥 빼면 구간마다의 난이도 차이가 섞이므로, 구간마다 먼저 빼고 요약한다.
+# ----------------------------------------------------------------------------
+def aggregate(segments, n):
+    agg = {"segments": len(segments),
+           "full_segments": sum(s["scored"] == n - 1 for s in segments),
+           "last_segment_scored": segments[-1]["scored"],}
+    for kind in ("ppl", "ppl_finite"):
+        for label in (BASE, FTZ):
+            vals = [(s[f"{kind}[{label}]"], s["scored"]) for s in segments
+                    if s[f"{kind}[{label}]"] is not None]
+            agg[f"{kind}[{label}]"] = describe(vals)
+            agg[f"{kind}_none_segments[{label}]"] = len(segments) - len(vals)
+        diffs = [(s[f"{kind}[{FTZ}]"] - s[f"{kind}[{BASE}]"], s["scored"]) for s in segments
+                 if s[f"{kind}[{FTZ}]"] is not None and s[f"{kind}[{BASE}]"] is not None]
+        agg[f"{kind}_diff"] = describe(diffs)
+    return agg
+
+
+# ----------------------------------------------------------------------------
+# summarize : 결과 표를 만든다 (summary.json의 results).
+#   segment_ids: 각 정답의 구간 번호. 창을 만들 때 붙인 번호를 그대로 받아 쓴다
+#                (구간 경계를 창 만들 때와 집계할 때 두 번 따로 계산하지 않기 위해).
+#   반환
+#     overall : 이번 실행(N 하나)의 모든 정답으로 계산한 결과 한 줄
+#     by_size : [{segment_size: N, segments: 구간별 결과 목록, aggregate: 구간 PPL 통계}]
+#               (실행 1번에 N은 하나뿐이지만, 여러 N을 모아 그리는 그림 코드와 같은 모양을 쓰려고 목록으로 둔다)
+# ----------------------------------------------------------------------------
+def summarize(nll, cols, positions, segment_ids, n):
+    overall = segment_stats(nll, cols, torch.ones_like(positions, dtype=torch.bool))
+    segments = []
+    for b in segment_ids.unique(sorted=True).tolist():
+        sel = segment_ids == b
+        segments.append({"segment": b,
+                         "first_position": int(positions[sel].min()),
+                         "last_position": int(positions[sel].max()),
+                         **segment_stats(nll, cols, sel)})
+    by_size = [{"segment_size": n, "segments": segments, "aggregate": aggregate(segments, n)}]
+    return {"overall": overall, "by_size": by_size}

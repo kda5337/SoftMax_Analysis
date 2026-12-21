@@ -8,7 +8,7 @@ from eval_scoring import BASE, PROB_DTYPE, histogram_layout, score_rows, summari
 from eval_outputs import print_report, save_results
 from transformers import AutoModelForCausalLM
 from e_i_and_p_i import exp_and_post_ftz_softmax
-from data import iter_eval_windows
+from data import iter_segment_windows
 
 import heapq
 import time
@@ -24,6 +24,7 @@ class ScoreParts:
     hist_total: dict = field(default_factory=dict)
     hist_rows: dict = field(default_factory=dict)
     positions: list = field(default_factory=list)
+    segments: list = field(default_factory=list)
     targets: list = field(default_factory=list)
     windows_of: list = field(default_factory=list)
     context: list = field(default_factory=list)
@@ -45,9 +46,10 @@ class ScoreParts:
         positions = torch.cat(self.positions)
         if positions.unique().numel() != positions.numel() or positions.numel() != expected:
             raise RuntimeError("정답 위치가 중복되었거나 누락되었습니다.")
+        segments = torch.cat(self.segments)
         nll = {k: torch.cat(v) for k, v in self.nll.items()}
         cols = {k: torch.cat(v) for k, v in self.cols.items()}
-        return positions, nll, cols
+        return positions, segments, nll, cols
 
 def load_model(args, ids):
     print(f"모델 로딩: {args.model} (device={args.device}, dtype={args.dtype})", flush=True)
@@ -103,17 +105,18 @@ def run_windows(model, windows, args, layouts) -> ScoreParts:
                     collect_cases(parts.cases, args.dump_cases, number, logits[part], targets[part],
                                   positions[part], nll, cols, args.temperature)
             parts.positions.append(positions.cpu())
+            parts.segments.append(torch.full((scored,), window.segment, dtype=torch.int64))
             parts.targets.append(targets.cpu())
             parts.windows_of.append(torch.full((scored,), number - 1, dtype=torch.int64))
             parts.context.append((positions - window.start).cpu())
             if args.device == "cuda":
                 torch.cuda.synchronize()
-            parts.window_rows.append({"window": number - 1, "start": window.start,
+            parts.window_rows.append({"window": number - 1, "segment": window.segment, "start": window.start,
                                       "end": window.start + len(window.input_ids),
                                       "first_target": int(positions[0]), "last_target": int(positions[-1]),
                                       "scored": scored, "seconds": time.perf_counter() - window_started})
             elapsed = time.perf_counter() - started
-            print(f"윈도 {number}/{len(windows)} 채점 {scored}개 "
+            print(f"N={args.segment_size} 구간 {window.segment} 윈도 {number}/{len(windows)} 채점 {scored}개 "
                   f"({elapsed:.0f}s, 남은 예상 {elapsed / number * (len(windows) - number):.0f}s)", flush=True)
     parts.seconds = time.perf_counter() - started
     return parts
@@ -125,7 +128,6 @@ def main() -> None:
     args.dtype = resolve_dtype(args.dtype, args.device, from_default=args.dtype_from_default)
     torch.manual_seed(args.seed)
     ids, meta = load_prepared(args.data, args)
-    counts = sorted(set(args.eval_token_counts))
     notes = config_warnings(args)
     for note in notes:
         print(f"[주의] {note}")
@@ -135,15 +137,18 @@ def main() -> None:
 
     model = load_model(args, ids)
     layouts = {PROB_DTYPE: histogram_layout(PROB_DTYPE)}
-    windows = list(iter_eval_windows(ids, eval_tokens=counts[-1],
-                                     context_length=args.context_length, stride=args.stride))
+    windows = list(iter_segment_windows(ids, segment_size=args.segment_size,
+                                        context_length=args.context_length, stride=args.stride))
+    expected = sum(w.scored_tokens for w in windows)
+    print(f"구간 크기 N={args.segment_size:,}: 구간 {len({w.segment for w in windows})}개, "
+          f"정답 {expected:,}개, 창 {len(windows)}개", flush=True)
     parts = run_windows(model, windows, args, layouts)
 
-    positions, nll, cols = parts.finish(counts[-1])
-    table = summarize(nll, cols, positions, counts)
+    positions, segments, nll, cols = parts.finish(expected)
+    table = summarize(nll, cols, positions, segments, args.segment_size)
     print_report(table, list(nll))
-    save_results(output_dir, args, model, meta, ids, notes, counts, len(windows),
-                 layouts, table, parts, positions, nll, cols, started_at)
+    save_results(output_dir, args, model, meta, ids, notes, len(windows),
+                 layouts, table, parts, positions, segments, nll, cols, started_at)
 
 if __name__ == "__main__":
     main()

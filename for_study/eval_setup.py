@@ -51,9 +51,14 @@ def parse_args() -> argparse.Namespace:
                         help="auto: GPU 탐지 시 cuda, 없으면 cpu (기본: config device, 없으면 auto)")
     parser.add_argument("--dtype", choices=["auto", "float32", "float16", "bfloat16"],
                         default=None, help="모델 가중치 자료형 (기본: config dtype, 없으면 auto)")
-    # 채점 규모와 창 구조: N개 정답을 길이 2048, 간격 512인 창으로 채점
-    parser.add_argument("--eval-token-counts", type=int, nargs="+",
-                        default=cfg.get("eval_token_counts", [2048, 4096, 8192, 16384, 32768]))
+    # 구간 크기와 창 구조
+    #   --segment-size N : 전체 토큰을 N개씩 자른 구간마다 독립 문서로 채점 (실행 1번 = N 하나)
+    #                      2K~32K를 모두 돌리려면 run_segments.sh가 N을 바꿔 가며 5번 실행한다.
+    #   구간 안의 창: 길이 2048(--context-length), 간격 512(--stride)
+    parser.add_argument("--segment-size", type=int, required=True,
+                        help="구간 크기 N. 전체 토큰을 N개씩 겹치지 않게 잘라(마지막 남는 구간 포함) 구간마다 "
+                             "독립 문서로 채점 (BOS 없음, 구간 첫 토큰은 채점 안 함). "
+                             "여러 N은 run_segments.sh로 차례대로 실행")
     parser.add_argument("--context-length", type=int, default=cfg.get("context_length", 2048))
     parser.add_argument("--stride", type=int, default=cfg.get("stride", 512))
     # 확률 계산: logits를 T로 나눈 뒤 softmax. 채점 기본은 T=1 (모델 그대로의 확률)
@@ -85,8 +90,10 @@ def parse_args() -> argparse.Namespace:
             parser.error(f"{name}는 유한한 양수여야 합니다.")
     if args.nucleus_top_p is not None and not 0 < args.nucleus_top_p <= 1:
         parser.error("--nucleus-top-p는 0 초과 1 이하이어야 합니다.")
-    if args.chunk < 1 or args.dump_cases < 0 or any(n < 1 for n in args.eval_token_counts):
-        parser.error("chunk와 평가 토큰 수는 양수, dump-cases는 0 이상이어야 합니다.")
+    if args.chunk < 1 or args.dump_cases < 0:
+        parser.error("chunk는 양수, dump-cases는 0 이상이어야 합니다.")
+    if args.segment_size < 2:    # 구간에 토큰이 2개는 있어야 정답이 1개 생김
+        parser.error("--segment-size는 2 이상이어야 합니다.")
     if cfg.get("batch_size", 1) != 1:
         parser.error("윈도 구조상 batch_size는 1만 지원합니다.")
 
@@ -106,7 +113,9 @@ def parse_args() -> argparse.Namespace:
 #   검사 1. 토큰 목록의 sha256이 저장 당시 값과 같은가 → 파일 손상 여부
 #   검사 2. config의 dataset/dataset_config/split이 시험지와 같은가
 #   검사 3. 창 설정이 시험지를 만들 때와 다르면 경고만 출력
-#   검사 4. 정답 N개를 채점하려면 토큰이 N+1개 필요 (첫 토큰은 정답이 될 수 없음)
+#   검사 4. 시험지에 split 전체 토큰이 저장되어 있는가
+#           (예전 data.py로 만든 앞 32K만 있는 파일로 돌리면 구간 수가 조용히 줄어드는 것을 막음)
+#   검사 5. 구간 크기 N이 전체 토큰 수보다 크지 않은가
 # ----------------------------------------------------------------------------
 def load_prepared(path: Path, args: argparse.Namespace) -> tuple[list[int], dict]:
     with path.open(encoding="utf-8") as stream:
@@ -122,9 +131,11 @@ def load_prepared(path: Path, args: argparse.Namespace) -> tuple[list[int], dict
     for key in ("context_length", "stride"):
         if key in meta and meta[key] != getattr(args, key):
             print(f"[주의] 시험지는 {key}={meta[key]}로 만들어졌지만 {getattr(args, key)}로 채점합니다.")
-    if max(args.eval_token_counts) > len(ids) - 1:
-        raise SystemExit(f"정답 {max(args.eval_token_counts)}개에는 토큰 {max(args.eval_token_counts) + 1}개가 "
-                         f"필요하지만 시험지에는 {len(ids)}개뿐입니다.")
+    if meta.get("saved_input_tokens") != meta.get("total_split_tokens"):
+        raise SystemExit("prepared_data.json에 split 전체 토큰이 저장되어 있지 않습니다. "
+                         "수정된 data.py로 다시 만드세요.")
+    if args.segment_size > len(ids):
+        raise SystemExit(f"구간 크기 {args.segment_size:,}가 시험지 토큰 수 {len(ids):,}보다 큽니다.")
     return ids, meta
 
 

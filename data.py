@@ -22,6 +22,7 @@ class EvalWindow:
     score_mask: tuple[bool, ...]
     target_positions: tuple[int, ...]
     start: int
+    segment: int = 0
 
     @property
     def scored_tokens(self) -> int:
@@ -74,6 +75,30 @@ def iter_eval_windows(
         end = min(end + stride, stop)
 
 
+def iter_segment_windows(
+    token_ids: Sequence[int],
+    *,
+    segment_size: int,
+    context_length: int = 2048,
+    stride: int = 512,
+) -> Iterator[EvalWindow]:
+    if segment_size < 2:
+        raise ValueError("segment_size는 2 이상이어야 합니다.")
+    for segment, seg_start in enumerate(range(0, len(token_ids), segment_size)):
+        seg = token_ids[seg_start:seg_start + segment_size]
+        if len(seg) < 2:
+            continue
+        for window in iter_eval_windows(seg, eval_tokens=len(seg) - 1,
+                                        context_length=context_length, stride=stride):
+            yield EvalWindow(
+                input_ids=window.input_ids,
+                score_mask=window.score_mask,
+                target_positions=tuple(p + seg_start for p in window.target_positions),
+                start=window.start + seg_start,
+                segment=segment,
+            )
+
+
 def prepare_data(
     *,
     model: str = "meta-llama/Llama-3.2-3B",
@@ -116,7 +141,7 @@ def prepare_data(
     required = counts[-1] + 1
     if len(ids) < required:
         raise ValueError(f"필요 토큰 {required:,}개, 실제 split 토큰 {len(ids):,}개")
-    selected = ids[:required]
+    selected = ids
     digest = hashlib.sha256(
         json.dumps(selected, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
@@ -150,7 +175,9 @@ def main() -> None:
     parser.add_argument("--dataset", default="Salesforce/wikitext")
     parser.add_argument("--dataset-config", default="wikitext-2-raw-v1")
     parser.add_argument("--split", choices=("train", "validation", "test"), default="test")
-    parser.add_argument("--eval-token-counts", type=int, nargs="+", default=DEFAULT_COUNTS)
+    parser.add_argument("--eval-token-counts", type=int, nargs="+", default=DEFAULT_COUNTS,
+                        help="구간 크기 목록. 전체 토큰을 각 크기 N으로 겹치지 않게 잘라(마지막 남는 구간 포함) "
+                             "구간마다 독립 문서로 채점. 여기서는 N별 창 수·정답 수만 미리 셉니다")
     parser.add_argument("--context-length", type=int, default=2048)
     parser.add_argument("--stride", type=int, default=512)
     parser.add_argument("--dataset-revision", default="main")
@@ -179,21 +206,26 @@ def main() -> None:
         split=args.split, eval_token_counts=args.eval_token_counts,
         dataset_revision=args.dataset_revision, tokenizer_revision=args.tokenizer_revision,
         cache_dir=cache_dir,)
-    total = window_count = 0
-    for window in iter_eval_windows(
-        prepared["token_ids"], eval_tokens=max(args.eval_token_counts),
-        context_length=args.context_length, stride=args.stride,):
-        total += window.scored_tokens
-        window_count += 1
+    plan = {}
+    for size in prepared["metadata"]["eval_token_counts"]:
+        scored = windows = 0
+        segments = set()
+        for window in iter_segment_windows(
+            prepared["token_ids"], segment_size=size,
+            context_length=args.context_length, stride=args.stride,):
+            scored += window.scored_tokens
+            windows += 1
+            segments.add(window.segment)
+        plan[str(size)] = {"segments": len(segments), "scored_tokens": scored, "window_count": windows}
     prepared["metadata"].update(
-        context_length=args.context_length, stride=args.stride,
-        scored_tokens=total, window_count=window_count,)
+        context_length=args.context_length, stride=args.stride, segment_plan=plan,)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as stream:
         json.dump(prepared, stream, ensure_ascii=False, indent=2)
     print(f"저장: {output.resolve()}")
-    print(f"입력 {len(prepared['token_ids']):,}개 / 정답 {total:,}개 / 윈도 {window_count}개")
-    print(f"평가 규모: {prepared['metadata']['eval_token_counts']}")
+    print(f"입력 토큰 {len(prepared['token_ids']):,}개 (split 전체)")
+    for size, p in plan.items():
+        print(f"N={int(size):,}: 구간 {p['segments']}개 / 정답 {p['scored_tokens']:,}개 / 창 {p['window_count']}개")
 
 
 if __name__ == "__main__":

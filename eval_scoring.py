@@ -94,39 +94,79 @@ def score_rows(logits, targets, args, layouts):
     return nll, cols, hist, hist_rows
 
 
-def summarize(nll, cols, positions, counts):
-    table = []
-    for n in counts:
-        sel = positions <= n
-        row = {"eval_tokens": n, "scored": int(sel.sum())}
-        for label, values in nll.items():
-            part = values[sel]
-            total = part.sum().item()
-            finite = math.isfinite(total)
-            row[f"ppl[{label}]"] = math.exp(total / n) if finite else None
-            row[f"nll_sum[{label}]"] = total if finite else None
-            row[f"infinite_nll_tokens[{label}]"] = int((~torch.isfinite(part)).sum())
-        diff = nll[FTZ][sel] - nll[BASE][sel]
-        finite = torch.isfinite(diff)
-        removed = cols["removed_mass_total"][sel]
-        stage = cols["target_flushed_stage"][sel]
+def segment_stats(nll, cols, sel):
+    count = int(sel.sum())
+    both = torch.isfinite(nll[BASE]) & torch.isfinite(nll[FTZ])
+    row = {"scored": count, "finite_shared_tokens": int((sel & both).sum())}
+    for label, values in nll.items():
+        part = values[sel]
+        total = part.sum().item()
+        finite = math.isfinite(total)
+        row[f"ppl[{label}]"] = math.exp(total / count) if finite else None
+        row[f"nll_sum[{label}]"] = total if finite else None
+        row[f"infinite_nll_tokens[{label}]"] = int((~torch.isfinite(part)).sum())
+        shared = values[sel & both]
+        row[f"ppl_finite[{label}]"] = math.exp(shared.mean().item()) if shared.numel() else None
+    diff = nll[FTZ][sel] - nll[BASE][sel]
+    finite = torch.isfinite(diff)
+    removed = cols["removed_mass_total"][sel]
+    stage = cols["target_flushed_stage"][sel]
 
-        def mean(key):
-            return cols[key][sel].double().mean().item()
+    def mean(key):
+        return cols[key][sel].double().mean().item()
 
-        row["ftz"] = {
-            "mean_zeros_before_ftz_per_token": mean("zeros_before_ftz"),
-            "mean_stage1_flushed_per_token": mean("stage1_flushed_count"),
-            "mean_stage1_removed_exp_sum": mean("stage1_removed_exp_sum"),
-            "mean_stage2_flushed_per_token": mean("stage2_flushed_count"),
-            "mean_stage2_removed_mass": mean("stage2_removed_mass"),
-            "mean_zeros_after_division_per_token": mean("zeros_after_division"),
-            "mean_removed_mass_total": removed.mean().item(),
-            "max_removed_mass_total": removed.max().item(),
-            "target_flushed_tokens": int(cols["target_flushed"][sel].sum()),
-            "target_flushed_stage1": int((stage == 1).sum()),
-            "target_flushed_stage2": int((stage == 2).sum()),
-            "sum_overflow_tokens": int(cols["sum_overflow"][sel].sum()),
-            "max_abs_nll_change_finite": diff[finite].abs().max().item() if finite.any() else None,}
-        table.append(row)
-    return table
+    row["ftz"] = {
+        "mean_zeros_before_ftz_per_token": mean("zeros_before_ftz"),
+        "mean_stage1_flushed_per_token": mean("stage1_flushed_count"),
+        "mean_stage1_removed_exp_sum": mean("stage1_removed_exp_sum"),
+        "mean_stage2_flushed_per_token": mean("stage2_flushed_count"),
+        "mean_stage2_removed_mass": mean("stage2_removed_mass"),
+        "mean_zeros_after_division_per_token": mean("zeros_after_division"),
+        "mean_removed_mass_total": removed.mean().item(),
+        "max_removed_mass_total": removed.max().item(),
+        "target_flushed_tokens": int(cols["target_flushed"][sel].sum()),
+        "target_flushed_stage1": int((stage == 1).sum()),
+        "target_flushed_stage2": int((stage == 2).sum()),
+        "sum_overflow_tokens": int(cols["sum_overflow"][sel].sum()),
+        "max_abs_nll_change_finite": diff[finite].abs().max().item() if finite.any() else None,}
+    return row
+
+
+def describe(pairs):
+    if not pairs:
+        return None
+    v = torch.tensor([p for p, _ in pairs], dtype=torch.float64)
+    w = torch.tensor([c for _, c in pairs], dtype=torch.float64)
+    return {"count": len(pairs), "mean": v.mean().item(),
+            "std": v.std().item() if len(pairs) > 1 else None,
+            "min": v.min().item(), "max": v.max().item(),
+            "weighted_mean": ((v * w).sum() / w.sum()).item(),}
+
+
+def aggregate(segments, n):
+    agg = {"segments": len(segments),
+           "full_segments": sum(s["scored"] == n - 1 for s in segments),
+           "last_segment_scored": segments[-1]["scored"],}
+    for kind in ("ppl", "ppl_finite"):
+        for label in (BASE, FTZ):
+            vals = [(s[f"{kind}[{label}]"], s["scored"]) for s in segments
+                    if s[f"{kind}[{label}]"] is not None]
+            agg[f"{kind}[{label}]"] = describe(vals)
+            agg[f"{kind}_none_segments[{label}]"] = len(segments) - len(vals)
+        diffs = [(s[f"{kind}[{FTZ}]"] - s[f"{kind}[{BASE}]"], s["scored"]) for s in segments
+                 if s[f"{kind}[{FTZ}]"] is not None and s[f"{kind}[{BASE}]"] is not None]
+        agg[f"{kind}_diff"] = describe(diffs)
+    return agg
+
+
+def summarize(nll, cols, positions, segment_ids, n):
+    overall = segment_stats(nll, cols, torch.ones_like(positions, dtype=torch.bool))
+    segments = []
+    for b in segment_ids.unique(sorted=True).tolist():
+        sel = segment_ids == b
+        segments.append({"segment": b,
+                         "first_position": int(positions[sel].min()),
+                         "last_position": int(positions[sel].max()),
+                         **segment_stats(nll, cols, sel)})
+    by_size = [{"segment_size": n, "segments": segments, "aggregate": aggregate(segments, n)}]
+    return {"overall": overall, "by_size": by_size}
