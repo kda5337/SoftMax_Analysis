@@ -74,7 +74,7 @@ case "${1:-}" in
         fi
         # bash를 띄우고 그 안에서 명령을 입력하므로, 채점이 끝나도 화면과 세션이 남습니다.
         tmux new-session -d -s "$SESSION" -c "$ROOT" bash
-        tmux send-keys -t "=$SESSION" \
+        tmux send-keys -t "=$SESSION:" \
             "$command 2>&1 | tee $(printf '%q' "$log"); echo; echo \"[끝] 종료 코드 \${PIPESTATUS[0]} (0이면 정상). 로그: $(printf '%q' "$log")\"" C-m
         echo "세션 '$SESSION'에서 채점을 시작했습니다."
         echo "  로그 파일: $log"

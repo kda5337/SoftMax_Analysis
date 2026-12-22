@@ -88,6 +88,17 @@ def run_quiet(command: list[str]) -> str | None:
         return None
     return result.stdout.strip() if result.returncode == 0 else None
 
+# ----------------------------------------------------------------------------
+# cudnn_version : environment.json에 적을 cuDNN 버전
+#   서버에 PyTorch와 다른 버전의 cuDNN이 깔려 있으면(LD_LIBRARY_PATH 등)
+#   버전을 묻는 순간 RuntimeError가 난다. 기록용 정보라 이때는 None(null)으로 적고 넘어간다.
+#   채점(모델 실행, PPL 계산)에는 영향이 없다.
+# ----------------------------------------------------------------------------
+def cudnn_version():
+    try:
+        return torch.backends.cudnn.version() if torch.backends.cudnn.is_available() else None
+    except RuntimeError:
+        return None
 
 # ----------------------------------------------------------------------------
 # collect_environment : 같은 결과를 다시 얻는 데 필요한 실행 환경 기록
@@ -111,7 +122,7 @@ def collect_environment(args, model, started_at: str, seconds: float) -> dict:
         "platform": platform.platform(),
         "versions": {"torch": torch.__version__, "transformers": transformers.__version__,
                      "torch_cuda": torch.version.cuda,
-                     "cudnn": torch.backends.cudnn.version() if torch.backends.cudnn.is_available() else None},
+                     "cudnn": cudnn_version()},
         "device": args.device,
         "model_dtype": args.dtype,
         "cpu_threads": torch.get_num_threads(),

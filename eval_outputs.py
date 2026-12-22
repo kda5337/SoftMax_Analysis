@@ -56,6 +56,11 @@ def run_quiet(command: list[str]) -> str | None:
         return None
     return result.stdout.strip() if result.returncode == 0 else None
 
+def cudnn_version():
+    try:
+        return torch.backends.cudnn.version() if torch.backends.cudnn.is_available() else None
+    except RuntimeError:
+        return None
 
 def collect_environment(args, model, started_at: str, seconds: float) -> dict:
     status = run_quiet(["git", "status", "--porcelain"])
@@ -71,7 +76,7 @@ def collect_environment(args, model, started_at: str, seconds: float) -> dict:
         "platform": platform.platform(),
         "versions": {"torch": torch.__version__, "transformers": transformers.__version__,
                      "torch_cuda": torch.version.cuda,
-                     "cudnn": torch.backends.cudnn.version() if torch.backends.cudnn.is_available() else None},
+                     "cudnn": cudnn_version()},
         "device": args.device,
         "model_dtype": args.dtype,
         "cpu_threads": torch.get_num_threads(),
