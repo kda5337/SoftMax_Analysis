@@ -1,22 +1,22 @@
 # 역할: WikiText test 데이터 **전체**를 Llama 토큰으로 변환해 저장하고,
-# FP16/FTZ 비교에 쓸 평가 윈도를 만드는 규칙을 담습니다.
+# FP16/FTZ 비교에 쓸 평가 입력(구간)을 만드는 규칙을 담습니다.
 #
 # 용어
 #   구간(segment) : 전체 토큰을 N개씩 겹치지 않게 자른 단위. N = 2K, 4K, 8K, 16K, 32K (K=1024).
 #                   마지막에 남는 짧은 구간도 포함합니다.
-#   윈도(window)  : 구간 안에서 모델에 한 번에 넣는 최대 2048 토큰 묶음.
-#                   첫 윈도는 구간 시작부터 2048개, 이후 512개(stride)씩 밀며 새로 들어온 512개만 채점.
+#   입력 단위     : 구간 하나 전체를 모델에 한 번에 넣습니다 (N=4K면 토큰 0~4095를 한 번에).
+#                   구간 안을 다시 창으로 나누거나 밀지 않습니다(stride 없음).
 #
 # 구간은 서로 독립된 문서처럼 다룹니다(구간 경계에서 문맥이 끊김).
-#   - 윈도는 구간 밖으로 나가지 않으므로 다음 구간은 앞 구간의 토큰을 보지 않습니다.
+#   - 모델은 구간 안의 토큰만 보므로 다음 구간은 앞 구간의 토큰을 보지 않습니다.
 #   - BOS/EOS를 추가하지 않으므로 각 구간의 첫 토큰은 앞 문맥이 없어 채점하지 않고 입력으로만 씁니다.
-#     그래서 꽉 찬 구간 하나에서 채점하는 정답은 N-1개입니다.
+#     그래서 꽉 찬 구간 하나에서 채점하는 정답은 N-1개이고, 각 정답은 구간 안의 앞 토큰을 모두 봅니다.
 #
 # 모델 로딩과 FTZ는 하지 않습니다. 빈 줄을 유지하여 text 행을 '\n\n'으로 연결합니다.
 # 실행: python data.py --output-dir dataset_full --cache-dir dataset/cache
 # 기본 저장: 이 파일 옆 dataset/cache/{hub,datasets}, dataset/prepared_data.json
 # GPU는 필요하지 않습니다. 토큰 ID는 정수이므로 FP16으로 변환하지 않습니다.
-"""재현 가능한 WikiText 토큰 준비 및 구간별 batch size 1 슬라이딩 윈도."""
+"""재현 가능한 WikiText 토큰 준비 및 구간별 batch size 1 평가 입력 (구간 전체를 한 번에)."""
 
 from __future__ import annotations
 
@@ -44,11 +44,11 @@ class EvalWindow:
     labels를 미리 이동하지 마세요.
     """
 
-    input_ids: tuple[int, ...]          # 모델에 넣는 토큰 (최대 2048개)
-    score_mask: tuple[bool, ...]        # True = 이 위치의 토큰을 정답으로 채점 (윈도 끝쪽에 연속)
+    input_ids: tuple[int, ...]          # 모델에 넣는 토큰 = 구간 전체 (최대 N개)
+    score_mask: tuple[bool, ...]        # True = 이 위치의 토큰을 정답으로 채점 (첫 토큰만 False)
     target_positions: tuple[int, ...]   # 각 토큰의 문서 전체 기준 위치
-    start: int                          # 윈도 첫 토큰의 문서 전체 기준 위치
-    segment: int = 0                    # 이 윈도가 속한 구간 번호 (0부터)
+    start: int                          # 구간 첫 토큰의 문서 전체 기준 위치
+    segment: int = 0                    # 구간 번호 (0부터)
 
     @property
     def scored_tokens(self) -> int:
@@ -71,67 +71,21 @@ class EvalWindow:
         }
 
 
-def iter_eval_windows(
-    token_ids: Sequence[int],
-    *,
-    eval_tokens: int = 32768,
-    context_length: int = 2048,
-    stride: int = 512,
-) -> Iterator[EvalWindow]:
-    """token_ids 앞에서부터 eval_tokens개의 정답을 중복 없이 평가할 윈도를 반환합니다.
-
-    처음에는 최대 context_length 길이를 사용하고, 이후 stride개씩
-    새 정답을 채점합니다. 마지막 부분 윈도도 앞 문맥을 최대한 유지합니다.
-    첫 토큰(위치 0)은 앞 문맥이 없으므로 채점하지 않습니다.
-    채점에서는 구간 하나의 토큰만 넘겨 받아 쓰입니다(iter_segment_windows 참고).
-
-    예) 토큰 4096개, context_length=2048, stride=512
-        윈도 1: 입력 0~2047,    채점 1~2047   (2047개, 문맥 1~2047)
-        윈도 2: 입력 512~2559,  채점 2048~2559 (512개, 문맥 1536~2047)
-        ...
-        윈도 5: 입력 2048~4095, 채점 3584~4095
-    """
-    if eval_tokens < 1:
-        raise ValueError("eval_tokens는 1 이상이어야 합니다.")
-    if context_length < 2 or not 1 <= stride < context_length:
-        raise ValueError("context_length >= 2, 1 <= stride < context_length가 필요합니다.")
-    if len(token_ids) < eval_tokens + 1:
-        raise ValueError(
-            f"정답 {eval_tokens}개에는 최소 {eval_tokens + 1}개 토큰이 필요하지만 "
-            f"{len(token_ids)}개만 있습니다."
-        )
-
-    stop = eval_tokens + 1
-    next_target = 1
-    end = min(context_length, stop)
-    while next_target < stop:
-        start = max(0, end - context_length)
-        positions = tuple(range(start, end))
-        yield EvalWindow(
-            input_ids=tuple(token_ids[start:end]),
-            score_mask=tuple(position >= next_target for position in positions),
-            target_positions=positions,
-            start=start,
-        )
-        next_target = end
-        end = min(end + stride, stop)
-
-
 def iter_segment_windows(
     token_ids: Sequence[int],
     *,
     segment_size: int,
-    context_length: int = 2048,
-    stride: int = 512,
 ) -> Iterator[EvalWindow]:
-    """전체 토큰을 segment_size개씩 겹치지 않게 잘라(마지막 남는 구간 포함) 구간마다 독립 문서로 창을 만듭니다.
+    """전체 토큰을 segment_size개씩 겹치지 않게 잘라(마지막 남는 구간 포함) 구간마다 입력 1개를 만듭니다.
 
-    구간 안에서는 iter_eval_windows와 같이 첫 창 context_length, 이후 stride씩 밀며, 창은 구간 밖으로
-    나가지 않습니다. 구간의 첫 토큰은 앞 문맥이 없어 채점하지 않고(BOS 없음), 위치는 문서 전체 기준입니다.
+    구간 전체가 모델에 한 번에 들어가는 입력입니다(구간 안을 창으로 나누지 않음).
+    구간의 첫 토큰은 앞 문맥이 없어 채점하지 않고(BOS 없음), 위치는 문서 전체 기준입니다.
+    (이름의 window는 예전 코드와 결과 파일 이름을 맞추려고 남겨 둔 것이며, 지금은 창 1개 = 구간 1개)
 
     예) segment_size=4096
-        0번 구간: 토큰 0~4095    → 채점 1~4095    (4095개)
-        1번 구간: 토큰 4096~8191 → 채점 4097~8191 (4095개). 토큰 0~4095는 보지 않음
+        0번 구간: 입력 0~4095    → 채점 1~4095    (4095개, 문맥 1~4095)
+        1번 구간: 입력 4096~8191 → 채점 4097~8191 (4095개). 토큰 0~4095는 보지 않음
+        마지막 구간: 입력 286720~289075 (2,356개) → 채점 286721~289075 (2,355개)
     """
     if segment_size < 2:
         raise ValueError("segment_size는 2 이상이어야 합니다.")
@@ -139,17 +93,13 @@ def iter_segment_windows(
         seg = token_ids[seg_start:seg_start + segment_size]   # 이 구간의 토큰만 잘라냄
         if len(seg) < 2:            # 토큰 1개짜리 구간은 채점할 정답이 없음
             continue
-        # 구간 안에서는 기존 윈도 규칙을 그대로 사용 (위치는 구간 기준 0부터)
-        for window in iter_eval_windows(seg, eval_tokens=len(seg) - 1,
-                                        context_length=context_length, stride=stride):
-            # 구간 기준 위치에 구간 시작 위치를 더해 문서 전체 기준으로 바꿈
-            yield EvalWindow(
-                input_ids=window.input_ids,
-                score_mask=window.score_mask,
-                target_positions=tuple(p + seg_start for p in window.target_positions),
-                start=window.start + seg_start,
-                segment=segment,
-            )
+        yield EvalWindow(
+            input_ids=tuple(seg),                                       # 구간 전체가 입력
+            score_mask=(False,) + (True,) * (len(seg) - 1),             # 첫 토큰만 채점 제외
+            target_positions=tuple(range(seg_start, seg_start + len(seg))),  # 문서 전체 기준 위치
+            start=seg_start,
+            segment=segment,
+        )
 
 
 def prepare_data(
@@ -241,9 +191,7 @@ def main() -> None:
     parser.add_argument("--split", choices=("train", "validation", "test"), default="test")
     parser.add_argument("--eval-token-counts", type=int, nargs="+", default=DEFAULT_COUNTS,
                         help="구간 크기 목록. 전체 토큰을 각 크기 N으로 겹치지 않게 잘라(마지막 남는 구간 포함) "
-                             "구간마다 독립 문서로 채점. 여기서는 N별 창 수·정답 수만 미리 셉니다")
-    parser.add_argument("--context-length", type=int, default=2048)
-    parser.add_argument("--stride", type=int, default=512)
+                             "구간 전체를 모델에 한 번에 넣어 채점. 여기서는 N별 구간 수·정답 수만 미리 셉니다")
     parser.add_argument("--dataset-revision", default="main")
     parser.add_argument("--tokenizer-revision", default="main")
     parser.add_argument("--cache-dir", default=None,
@@ -253,8 +201,6 @@ def main() -> None:
     args = parser.parse_args()
     if any(n < 1 for n in args.eval_token_counts):
         parser.error("평가 토큰 수는 양수여야 합니다.")
-    if args.context_length < 2 or not 1 <= args.stride < args.context_length:
-        parser.error("context_length >= 2, 1 <= stride < context_length가 필요합니다.")
     output = args.output_dir / "prepared_data.json"
     if output.exists():
         parser.error(f"기존 결과를 보존합니다. 다른 --output-dir을 지정하세요: {output}")
@@ -271,30 +217,26 @@ def main() -> None:
         dataset_revision=args.dataset_revision, tokenizer_revision=args.tokenizer_revision,
         cache_dir=cache_dir,
     )
-    # 구간 크기 N마다 구간 수·정답 수·창 수를 미리 세어 metadata에 기록 (채점 전 확인용)
-    # 예상값(토큰 289,076개): N=2K 142구간/정답 288,934/창 142 ... N=32K 9구간/정답 289,067/창 538
+    # 구간 크기 N마다 구간 수(= 모델 실행 횟수)·정답 수를 미리 세어 metadata에 기록 (채점 전 확인용)
+    # 예상값(토큰 289,076개): 정답 = 전체 토큰 - 구간 수
+    #   N=2K 142구간/288,934, 4K 71/289,005, 8K 36/289,040, 16K 18/289,058, 32K 9/289,067
     plan = {}
     for size in prepared["metadata"]["eval_token_counts"]:
         scored = windows = 0
         segments = set()
-        for window in iter_segment_windows(
-            prepared["token_ids"], segment_size=size,
-            context_length=args.context_length, stride=args.stride,
-        ):
+        for window in iter_segment_windows(prepared["token_ids"], segment_size=size):
             scored += window.scored_tokens
             windows += 1
             segments.add(window.segment)
         plan[str(size)] = {"segments": len(segments), "scored_tokens": scored, "window_count": windows}
-    prepared["metadata"].update(
-        context_length=args.context_length, stride=args.stride, segment_plan=plan,
-    )
+    prepared["metadata"].update(segment_plan=plan)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as stream:
         json.dump(prepared, stream, ensure_ascii=False, indent=2)
     print(f"저장: {output.resolve()}")
     print(f"입력 토큰 {len(prepared['token_ids']):,}개 (split 전체)")
     for size, p in plan.items():
-        print(f"N={int(size):,}: 구간 {p['segments']}개 / 정답 {p['scored_tokens']:,}개 / 창 {p['window_count']}개")
+        print(f"N={int(size):,}: 구간 {p['segments']}개 (= 모델 실행 횟수) / 정답 {p['scored_tokens']:,}개")
 
 
 if __name__ == "__main__":

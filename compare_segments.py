@@ -10,18 +10,15 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from plot_results import BASE, FTZ, fig_ppl
-
-KINDS = ("ppl", "ppl_finite")
-STATS = ("count", "mean", "std", "min", "max", "weighted_mean")
+from plot_results import LABELS, REF, fig_ppl_compare, is_ppl_format
 
 
 def load_runs(root: Path) -> list[tuple[Path, dict]]:
     runs = []
     for path in sorted(root.glob("*/summary.json")):
         summary = json.loads(path.read_text(encoding="utf-8"))
-        if "segment_size" not in summary.get("settings", {}):
-            print(f"[건너뜀] 구간 독립 채점 형식이 아님: {path.parent}")
+        if "segment_size" not in summary.get("settings", {}) or not is_ppl_format(summary):
+            print(f"[건너뜀] PPL 결과 형식이 아님(예전 형식): {path.parent}")
             continue
         runs.append((path.parent, summary))
     runs.sort(key=lambda item: item[1]["settings"]["segment_size"])
@@ -31,33 +28,23 @@ def load_runs(root: Path) -> list[tuple[Path, dict]]:
     return runs
 
 
-def flatten(prefix: str, stats: dict | None) -> dict:
-    return {f"{prefix}_{k}": (None if stats is None else stats[k]) for k in STATS}
-
-
 def compare_row(summary: dict) -> dict:
-    settings, results = summary["settings"], summary["results"]
-    overall = results["overall"]
-    group = results["by_size"][0]
-    agg = group["aggregate"]
-    row = {"segment_size": settings["segment_size"],
-           "segments": agg["segments"],
-           "full_segments": agg["full_segments"],
-           "last_segment_scored": agg["last_segment_scored"],
-           "eval_tokens": settings["eval_tokens"],
-           "window_count": settings["window_count"],
+    table = summary["results"]
+    o, a = table["overall"], table["aggregate"]
+    row = {"segment_size": table["segment_size"],
+           "segments": a["segments"],
+           "eval_tokens": o["scored"],
+           "finite_tokens": o["finite_tokens"],
            "seconds": summary["seconds"]}
-    for label in (BASE, FTZ):
-        row[f"overall_ppl[{label}]"] = overall[f"ppl[{label}]"]
-        row[f"overall_ppl_finite[{label}]"] = overall[f"ppl_finite[{label}]"]
-        row[f"infinite_nll_tokens[{label}]"] = overall[f"infinite_nll_tokens[{label}]"]
-    row["finite_shared_tokens"] = overall["finite_shared_tokens"]
-    row["target_flushed_tokens"] = overall["ftz"]["target_flushed_tokens"]
-    for kind in KINDS:
-        for label in (BASE, FTZ):
-            row.update(flatten(f"{kind}[{label}]", agg[f"{kind}[{label}]"]))
-            row[f"{kind}_none_segments[{label}]"] = agg[f"{kind}_none_segments[{label}]"]
-        row.update(flatten(f"{kind}_diff", agg[f"{kind}_diff"]))
+    for label in LABELS:
+        row[f"ppl[{label}]"] = o[f"ppl[{label}]"]
+        row[f"zero_targets[{label}]"] = o[f"zero_targets[{label}]"]
+        row[f"zero_rate[{label}]"] = o[f"zero_rate[{label}]"]
+        row[f"ppl_finite[{label}]"] = o[f"ppl_finite[{label}]"]
+    for kind, label in [("ppl", REF)] + [("ppl_finite", label) for label in LABELS]:
+        stats = a[f"{kind}[{label}]"]
+        row[f"segment_{kind}[{label}]_mean"] = None if stats is None else stats["mean"]
+        row[f"segment_{kind}[{label}]_std"] = None if stats is None else stats["std"]
     return row
 
 
@@ -69,13 +56,13 @@ def main() -> None:
 
     runs = load_runs(args.root)
     if not runs:
-        raise SystemExit(f"{args.root}/*/summary.json에 구간 독립 채점 결과가 없습니다.")
+        raise SystemExit(f"{args.root}/*/summary.json에 PPL 결과가 없습니다.")
 
     compare = pd.DataFrame([compare_row(summary) for _, summary in runs])
     compare.to_csv(args.root / "segment_compare.csv", index=False, encoding="utf-8")
 
     frames = []
-    for run, summary in runs:
+    for run, _ in runs:
         path = run / "segments.csv"
         if path.exists():
             frames.append(pd.read_csv(path))
@@ -87,18 +74,18 @@ def main() -> None:
     out = args.root / "compare_figures"
     out.mkdir(exist_ok=True)
     plt.rcParams.update({"font.size": 10, "axes.spines.top": False, "axes.spines.right": False})
-    fig = fig_ppl([s["results"]["by_size"][0] for _, s in runs], [s["results"]["overall"] for _, s in runs])
+    fig = fig_ppl_compare([summary for _, summary in runs])
     fig.savefig(out / "fig_ppl_compare.png", dpi=args.dpi, bbox_inches="tight")
     plt.close(fig)
 
+    def show(v):
+        return "inf" if pd.isna(v) else f"{v:.4f}"
+
     print(f"비교한 구간 크기: {[s['settings']['segment_size'] for _, s in runs]}")
     for _, r in compare.iterrows():
-        def show(v):
-            return "inf" if pd.isna(v) else f"{v:.4f}"
-        print(f"N={int(r['segment_size']):,}: 구간 {int(r['segments'])}개, 정답 {int(r['eval_tokens']):,}개 | "
-              f"N 전체 PPL {show(r[f'overall_ppl[{BASE}]'])} -> {show(r[f'overall_ppl[{FTZ}]'])} | "
-              f"구간 PPL 평균 {show(r[f'ppl[{BASE}]_mean'])} -> {show(r[f'ppl[{FTZ}]_mean'])} | "
-              f"유한 정답만 구간 차이 평균 {show(r['ppl_finite_diff_mean'])}")
+        finite = " | ".join(f"{label} {show(r[f'ppl_finite[{label}]'])}" for label in LABELS)
+        print(f"N={int(r['segment_size']):,}: 정답 {int(r['eval_tokens']):,}개 | "
+              f"정확한 PPL {show(r[f'ppl[{REF}]'])} | 유한 정답만 ({int(r['finite_tokens']):,}개) {finite}")
     print(f"\n저장: {args.root / 'segment_compare.csv'}, {args.root / 'segments_all.csv'}, {out}")
 
 

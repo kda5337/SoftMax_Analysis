@@ -42,45 +42,10 @@ class EvalWindow:
         }
 
 
-def iter_eval_windows(
-    token_ids: Sequence[int],
-    *,
-    eval_tokens: int = 32768,
-    context_length: int = 2048,
-    stride: int = 512,
-) -> Iterator[EvalWindow]:
-    if eval_tokens < 1:
-        raise ValueError("eval_tokens는 1 이상이어야 합니다.")
-    if context_length < 2 or not 1 <= stride < context_length:
-        raise ValueError("context_length >= 2, 1 <= stride < context_length가 필요합니다.")
-    if len(token_ids) < eval_tokens + 1:
-        raise ValueError(
-            f"정답 {eval_tokens}개에는 최소 {eval_tokens + 1}개 토큰이 필요하지만 "
-            f"{len(token_ids)}개만 있습니다."
-        )
-
-    stop = eval_tokens + 1
-    next_target = 1
-    end = min(context_length, stop)
-    while next_target < stop:
-        start = max(0, end - context_length)
-        positions = tuple(range(start, end))
-        yield EvalWindow(
-            input_ids=tuple(token_ids[start:end]),
-            score_mask=tuple(position >= next_target for position in positions),
-            target_positions=positions,
-            start=start,
-        )
-        next_target = end
-        end = min(end + stride, stop)
-
-
 def iter_segment_windows(
     token_ids: Sequence[int],
     *,
     segment_size: int,
-    context_length: int = 2048,
-    stride: int = 512,
 ) -> Iterator[EvalWindow]:
     if segment_size < 2:
         raise ValueError("segment_size는 2 이상이어야 합니다.")
@@ -88,15 +53,13 @@ def iter_segment_windows(
         seg = token_ids[seg_start:seg_start + segment_size]
         if len(seg) < 2:
             continue
-        for window in iter_eval_windows(seg, eval_tokens=len(seg) - 1,
-                                        context_length=context_length, stride=stride):
-            yield EvalWindow(
-                input_ids=window.input_ids,
-                score_mask=window.score_mask,
-                target_positions=tuple(p + seg_start for p in window.target_positions),
-                start=window.start + seg_start,
-                segment=segment,
-            )
+        yield EvalWindow(
+            input_ids=tuple(seg),
+            score_mask=(False,) + (True,) * (len(seg) - 1),
+            target_positions=tuple(range(seg_start, seg_start + len(seg))),
+            start=seg_start,
+            segment=segment,
+        )
 
 
 def prepare_data(
@@ -177,9 +140,7 @@ def main() -> None:
     parser.add_argument("--split", choices=("train", "validation", "test"), default="test")
     parser.add_argument("--eval-token-counts", type=int, nargs="+", default=DEFAULT_COUNTS,
                         help="구간 크기 목록. 전체 토큰을 각 크기 N으로 겹치지 않게 잘라(마지막 남는 구간 포함) "
-                             "구간마다 독립 문서로 채점. 여기서는 N별 창 수·정답 수만 미리 셉니다")
-    parser.add_argument("--context-length", type=int, default=2048)
-    parser.add_argument("--stride", type=int, default=512)
+                             "구간 전체를 모델에 한 번에 넣어 채점. 여기서는 N별 구간 수·정답 수만 미리 셉니다")
     parser.add_argument("--dataset-revision", default="main")
     parser.add_argument("--tokenizer-revision", default="main")
     parser.add_argument("--cache-dir", default=None,
@@ -189,8 +150,6 @@ def main() -> None:
     args = parser.parse_args()
     if any(n < 1 for n in args.eval_token_counts):
         parser.error("평가 토큰 수는 양수여야 합니다.")
-    if args.context_length < 2 or not 1 <= args.stride < args.context_length:
-        parser.error("context_length >= 2, 1 <= stride < context_length가 필요합니다.")
     output = args.output_dir / "prepared_data.json"
     if output.exists():
         parser.error(f"기존 결과를 보존합니다. 다른 --output-dir을 지정하세요: {output}")
@@ -210,22 +169,19 @@ def main() -> None:
     for size in prepared["metadata"]["eval_token_counts"]:
         scored = windows = 0
         segments = set()
-        for window in iter_segment_windows(
-            prepared["token_ids"], segment_size=size,
-            context_length=args.context_length, stride=args.stride,):
+        for window in iter_segment_windows(prepared["token_ids"], segment_size=size):
             scored += window.scored_tokens
             windows += 1
             segments.add(window.segment)
         plan[str(size)] = {"segments": len(segments), "scored_tokens": scored, "window_count": windows}
-    prepared["metadata"].update(
-        context_length=args.context_length, stride=args.stride, segment_plan=plan,)
+    prepared["metadata"].update(segment_plan=plan)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as stream:
         json.dump(prepared, stream, ensure_ascii=False, indent=2)
     print(f"저장: {output.resolve()}")
     print(f"입력 토큰 {len(prepared['token_ids']):,}개 (split 전체)")
     for size, p in plan.items():
-        print(f"N={int(size):,}: 구간 {p['segments']}개 / 정답 {p['scored_tokens']:,}개 / 창 {p['window_count']}개")
+        print(f"N={int(size):,}: 구간 {p['segments']}개 (= 모델 실행 횟수) / 정답 {p['scored_tokens']:,}개")
 
 
 if __name__ == "__main__":

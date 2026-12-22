@@ -6,11 +6,9 @@ dataset: Salesforce/wikitext
 dataset_config: wikitext-2-raw-v1
 split: test
 
-eval_token_counts: [2048, 4096, 8192, 16384, 32768]  # 참고용 구간 크기 목록. 실제 실행 목록은 run_segments.sh의 SIZES (data.py는 같은 목록으로 N별 창 수를 미리 셈)
-context_length: 2048
-stride: 512
+eval_token_counts: [2048, 4096, 8192, 16384, 32768]  # 참고용 구간 크기 목록. 실제 실행 목록은 run_segments.sh의 SIZES (data.py는 같은 목록으로 N별 구간 수를 미리 셈). 구간 전체를 모델에 한 번에 입력
 batch_size: 1
 
-ftz_scope: weights
+ftz_scope: exp_and_probabilities  # FTZ 대상: softmax 안의 e_i와 p_i (가중치는 바꾸지 않음)
 ftz_threshold: 0.00006103515625  # 2^-14
 seed: 42

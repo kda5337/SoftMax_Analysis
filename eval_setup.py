@@ -35,40 +35,26 @@ def parse_args() -> argparse.Namespace:
                         default=None, help="모델 가중치 자료형 (기본: config dtype, 없으면 auto)")
     parser.add_argument("--segment-size", type=int, required=True,
                         help="구간 크기 N. 전체 토큰을 N개씩 겹치지 않게 잘라(마지막 남는 구간 포함) 구간마다 "
-                             "독립 문서로 채점 (BOS 없음, 구간 첫 토큰은 채점 안 함). "
+                             "독립 문서로 채점. 구간 전체를 모델에 한 번에 입력 (BOS 없음, 구간 첫 토큰은 채점 안 함). "
                              "여러 N은 run_segments.sh로 차례대로 실행")
-    parser.add_argument("--context-length", type=int, default=cfg.get("context_length", 2048))
-    parser.add_argument("--stride", type=int, default=cfg.get("stride", 512))
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--chunk", type=int, default=256,
-                        help="한 번에 확률을 계산할 위치 수 (메모리 절약)")
+                        help="한 번에 NLL을 계산할 위치 수 (메모리 절약)")
     parser.add_argument("--seed", type=int, default=cfg.get("seed", 42))
     parser.add_argument("--output-dir", type=Path, default=None,
                         help="결과 폴더 (기본: results/<실행시각>). 이미 있으면 멈춤")
     parser.add_argument("--token-format", choices=["parquet", "csv", "both"], default="parquet",
-                        help="정답별 기록 형식")
-    parser.add_argument("--nucleus-top-p", type=float, default=None,
-                        help="지정 시 top-p 후보 수와 정답 포함 여부를 FTZ 끔/켬으로 기록 (느림, 예: 0.9)")
-    parser.add_argument("--nucleus-temperature", type=float, default=0.6,
-                        help="top-p 후보 계산에 쓸 온도. 기본 0.6은 post_softmax_ftz.py 생성 기본값")
-    parser.add_argument("--per-token-histogram", action="store_true",
-                        help="정답별 확률 크기 분포도 저장 (prob_histogram_per_token.npz)")
-    parser.add_argument("--dump-cases", type=int, default=0, metavar="N",
-                        help="FTZ로 정답이 0이 된 사례 중 FTZ 전 정답 확률이 높은 N개의 상세 자료 저장")
+                        help="정답별 NLL 기록 형식")
     args = parser.parse_args()
     args.cfg = cfg
-    for name in ("temperature", "nucleus_temperature"):
-        value = getattr(args, name)
-        if not math.isfinite(value) or value <= 0:
-            parser.error(f"{name}는 유한한 양수여야 합니다.")
-    if args.nucleus_top_p is not None and not 0 < args.nucleus_top_p <= 1:
-        parser.error("--nucleus-top-p는 0 초과 1 이하이어야 합니다.")
-    if args.chunk < 1 or args.dump_cases < 0:
-        parser.error("chunk는 양수, dump-cases는 0 이상이어야 합니다.")
+    if not math.isfinite(args.temperature) or args.temperature <= 0:
+        parser.error("temperature는 유한한 양수여야 합니다.")
+    if args.chunk < 1:
+        parser.error("chunk는 양수여야 합니다.")
     if args.segment_size < 2:
         parser.error("--segment-size는 2 이상이어야 합니다.")
     if cfg.get("batch_size", 1) != 1:
-        parser.error("윈도 구조상 batch_size는 1만 지원합니다.")
+        parser.error("구간을 하나씩 모델에 넣으므로 batch_size는 1만 지원합니다.")
     args.device_strict = args.device is not None
     args.dtype_from_default = args.dtype is None
     args.device = args.device or cfg.get("device", "auto")
@@ -87,9 +73,6 @@ def load_prepared(path: Path, args: argparse.Namespace) -> tuple[list[int], dict
     for key, meta_key in (("dataset", "dataset"), ("dataset_config", "dataset_config"), ("split", "split")):
         if key in cfg and cfg[key] != meta[meta_key]:
             raise SystemExit(f"config {key}={cfg[key]!r}와 시험지 {meta[meta_key]!r}가 다릅니다.")
-    for key in ("context_length", "stride"):
-        if key in meta and meta[key] != getattr(args, key):
-            print(f"[주의] 시험지는 {key}={meta[key]}로 만들어졌지만 {getattr(args, key)}로 채점합니다.")
     if meta.get("saved_input_tokens") != meta.get("total_split_tokens"):
         raise SystemExit("prepared_data.json에 split 전체 토큰이 저장되어 있지 않습니다. "
                          "수정된 data.py로 다시 만드세요.")
