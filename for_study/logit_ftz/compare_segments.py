@@ -3,13 +3,13 @@
 # ----------------------------------------------------------------------------
 # 왜 필요한가
 #   N마다 모델 입력(구간 길이)이 달라서, eval_ftz_perplexity.py를 N 하나당 한 번씩
-#   5번 실행한다 (run_segments.sh). 그래서 결과도 results/<stamp>/N2048/, N4096/, ...
+#   5번 실행한다 (run_segments.sh). 그래서 결과도 results/logit_ftz/N2048/, N4096/, ...
 #   처럼 N별 폴더에 따로 저장된다. 이 파일은 그 폴더들의 summary.json을 모아 N끼리 비교한다.
 #
-# 만드는 파일 (results/<stamp>/ 안)
+# 만드는 파일 (results/logit_ftz/ 안)
 #   segment_compare.csv : N마다 한 줄. 구간 수, 정답 수, 유한 정답 수, 걸린 시간,
 #                         세 조건의 전체 PPL·확률 0인 정답 수(비율)·유한 정답만 PPL,
-#                         구간 PPL 평균·표준편차
+#                         구간 PPL 평균·표준편차 (ref_fp32도 저장. 그림·화면 출력에서만 뺀다)
 #   segments_all.csv    : 모든 N의 segments.csv를 합친 표 (구간마다 한 줄)
 #   compare_figures/fig_ppl_compare.png : plot_results.fig_ppl_compare()로 그린 N별 비교 그림
 #
@@ -18,7 +18,7 @@
 #     주로 문맥 길이 효과다. FTZ의 영향은 같은 N 안에서 세 조건을 비교해서 본다.
 #   - N마다 채점한 정답 수(eval_tokens)도 조금씩 다르다 (전체 토큰 - 구간 수).
 #
-# 실행: uv run compare_segments.py results/<stamp>
+# 실행 (for_study 폴더에서): uv run logit_ftz/compare_segments.py results/logit_ftz
 #       (run_segments.sh가 마지막에 자동으로 실행한다)
 # ============================================================================
 """구간 크기 N별 실행 결과의 PPL을 한데 모아 비교합니다."""
@@ -34,10 +34,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from plot_results import LABELS, REF, fig_ppl_compare, is_ppl_format
+from plot_results import COMPARE, LABELS, REF, fig_ppl_compare, is_ppl_format
 
 
-# results/<stamp>/*/summary.json을 모두 읽어 N 순서로 정렬한다.
+# results/logit_ftz/*/summary.json을 모두 읽어 N 순서로 정렬한다.
 #   예전 형식(ref_fp32 없음)은 건너뛴다. 같은 N이 두 번 있으면 멈춘다.
 def load_runs(root: Path) -> list[tuple[Path, dict]]:
     runs = []
@@ -79,7 +79,7 @@ def compare_row(summary: dict) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path, help="run_segments.sh가 만든 results/<stamp> 폴더")
+    parser.add_argument("root", type=Path, help="N별 결과 폴더들이 있는 폴더 (예: results/logit_ftz)")
     parser.add_argument("--dpi", type=int, default=200)
     args = parser.parse_args()
 
@@ -110,15 +110,16 @@ def main() -> None:
     fig.savefig(out / "fig_ppl_compare.png", dpi=args.dpi, bbox_inches="tight")
     plt.close(fig)
 
-    # 4) 화면 요약: N마다 정확한 PPL과 유한 정답만 PPL(세 조건)
+    # 4) 화면 요약: N마다 비교 두 조건(COMPARE)의 유한 정답만 PPL
+    #    ref_fp32 값은 segment_compare.csv에 그대로 남아 있다.
     def show(v):
         return "inf" if pd.isna(v) else f"{v:.4f}"
 
     print(f"비교한 구간 크기: {[s['settings']['segment_size'] for _, s in runs]}")
     for _, r in compare.iterrows():
-        finite = " | ".join(f"{label} {show(r[f'ppl_finite[{label}]'])}" for label in LABELS)
+        finite = " | ".join(f"{label} {show(r[f'ppl_finite[{label}]'])}" for label in COMPARE)
         print(f"N={int(r['segment_size']):,}: 정답 {int(r['eval_tokens']):,}개 | "
-              f"정확한 PPL {show(r[f'ppl[{REF}]'])} | 유한 정답만 ({int(r['finite_tokens']):,}개) {finite}")
+              f"유한 정답만 ({int(r['finite_tokens']):,}개) {finite}")
     print(f"\n저장: {args.root / 'segment_compare.csv'}, {args.root / 'segments_all.csv'}, {out}")
 
 

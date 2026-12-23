@@ -14,6 +14,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent
 REF, BASE, FTZ = "ref_fp32", "no_ftz", "exp_post_ftz"
 LABELS = (REF, BASE, FTZ)
+COMPARE = (BASE, FTZ)
 COLOR = {REF: "#2b6cb0", BASE: "#3a3a3a", FTZ: "#e4002b"}
 NAME = {REF: "FP32 reference", BASE: "FP16, FTZ off", FTZ: "FP16, FTZ on"}
 GRAY = "#b5b5b5"
@@ -22,7 +23,7 @@ GRAY = "#b5b5b5"
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", nargs="?", type=Path, default=None,
-                        help="결과 폴더 (기본: results/ 안에서 가장 최근 폴더)")
+                        help="결과 폴더 (기본: results/logit_ftz/ 안에서 가장 최근 폴더)")
     parser.add_argument("--formats", nargs="+", default=["png"], choices=["png", "pdf", "svg"])
     parser.add_argument("--dpi", type=int, default=200)
     return parser.parse_args()
@@ -33,9 +34,9 @@ def find_run(path: Path | None) -> Path:
         if not (path / "summary.json").exists():
             raise SystemExit(f"{path}에 summary.json이 없습니다. 결과 폴더가 맞는지 확인하세요.")
         return path
-    runs = [p.parent for p in (ROOT / "results").rglob("summary.json")]
+    runs = [p.parent for p in (ROOT.parent / "results" / "logit_ftz").rglob("summary.json")]
     if not runs:
-        raise SystemExit("results/ 안에 결과 폴더가 없습니다. 먼저 eval_ftz_perplexity.py를 실행하세요.")
+        raise SystemExit("results/logit_ftz/ 안에 결과 폴더가 없습니다. 먼저 eval_ftz_perplexity.py를 실행하세요.")
     return max(runs, key=lambda p: (p / "summary.json").stat().st_mtime)
 
 
@@ -52,10 +53,9 @@ def fig_ppl_segments(summary: dict):
     o, segs = table["overall"], table["segments"]
     x = [s["segment"] for s in segs]
     fig, ax = plt.subplots(figsize=(14, 4.8))
-    style = {REF: dict(lw=4, alpha=0.4, ms=5, zorder=1),
-             BASE: dict(lw=1.2, ls="--", ms=3, zorder=3),
+    style = {BASE: dict(lw=1.2, ls="--", ms=3, zorder=3),
              FTZ: dict(lw=1.2, ms=3, zorder=2)}
-    for label in LABELS:
+    for label in COMPARE:
         y = [np.nan if s[f"ppl_finite[{label}]"] is None else s[f"ppl_finite[{label}]"] for s in segs]
         ax.plot(x, y, color=COLOR[label], marker="o", **style[label],
                 label=f"{NAME[label]}  (all segments: {fmt(o[f'ppl_finite[{label}]'])})")
@@ -63,7 +63,7 @@ def fig_ppl_segments(summary: dict):
     ax.set_xlabel("segment index")
     ax.set_ylabel("segment PPL, finite targets only (lower is better)")
     ax.set_title(f"Segment PPL  (N = {table['segment_size']:,}, {len(segs)} segments, "
-                 f"FP32 reference PPL over all {o['scored']:,} targets = {fmt(o[f'ppl[{REF}]'])})")
+                 f"finite targets {o['finite_tokens']:,} of {o['scored']:,})")
     ax.legend(fontsize=9)
     fig.tight_layout()
     return fig
@@ -75,36 +75,41 @@ def fig_ppl_compare(summaries: list[dict]):
     x = np.arange(len(ns))
     ticks = [f"{n:,}" for n in ns]
     fig, axes = plt.subplots(1, 3, figsize=(17, 4.8))
+    w = 0.38
 
     ax = axes[0]
-    ref_all = [t["overall"][f"ppl[{REF}]"] for t in tables]
-    ax.plot(x, ref_all, color=COLOR[REF], lw=2.2, marker="s", label=f"{NAME[REF]} (all targets)")
-    for label in LABELS:
+    for k, label in enumerate(COMPARE):
         y = [t["overall"][f"ppl_finite[{label}]"] for t in tables]
-        ax.plot(x, y, color=COLOR[label], lw=1.2, ls="--", marker="o", label=f"{NAME[label]} (finite targets)")
-    for i, v in enumerate(ref_all):
-        ax.annotate(fmt(v), (x[i], v), textcoords="offset points", xytext=(0, 6), ha="center",
-                    fontsize=8, color=COLOR[REF])
+        ax.plot(x, y, color=COLOR[label], lw=1.4, ls="--" if label == BASE else "-", marker="o",
+                label=f"{NAME[label]} (finite targets)")
+        for xi, v in zip(x, y):
+            if v is not None:
+                ax.annotate(fmt(v), (xi, v), textcoords="offset points", xytext=(0, 6 if k == 0 else -12),
+                            ha="center", fontsize=8, color=COLOR[label])
     ax.set_xticks(x, ticks)
     ax.set_xlabel("segment size N")
-    ax.set_ylabel("PPL (lower is better)")
+    ax.set_ylabel("PPL, finite targets only (lower is better)")
     ax.set_title("PPL by segment size")
     ax.legend(fontsize=8)
 
     ax = axes[1]
-    data = [[s[f"ppl[{REF}]"] for s in t["segments"]] for t in tables]
-    ax.boxplot(data, positions=x, widths=0.5,
-               boxprops={"color": COLOR[REF]}, medianprops={"color": COLOR[REF]},
-               whiskerprops={"color": COLOR[REF]}, capprops={"color": COLOR[REF]},
-               flierprops={"markeredgecolor": COLOR[REF], "markersize": 3})
+    for k, label in enumerate(COMPARE):
+        data = [[s[f"ppl_finite[{label}]"] for s in t["segments"] if s[f"ppl_finite[{label}]"] is not None]
+                for t in tables]
+        c = COLOR[label]
+        ax.boxplot(data, positions=x + (k - 0.5) * w, widths=w * 0.9,
+                   boxprops={"color": c}, medianprops={"color": c},
+                   whiskerprops={"color": c}, capprops={"color": c},
+                   flierprops={"markeredgecolor": c, "markersize": 3})
+        ax.plot([], [], color=c, label=NAME[label])
     ax.set_xticks(x, ticks)
     ax.set_xlabel("segment size N")
-    ax.set_ylabel("segment PPL (FP32 reference)")
+    ax.set_ylabel("segment PPL, finite targets only")
     ax.set_title("Spread of segment PPL")
+    ax.legend(fontsize=8)
 
     ax = axes[2]
-    w = 0.38
-    for k, label in enumerate((BASE, FTZ)):
+    for k, label in enumerate(COMPARE):
         zeros = [t["overall"][f"zero_targets[{label}]"] for t in tables]
         rates = [t["overall"][f"zero_rate[{label}]"] for t in tables]
         pos = x + (k - 0.5) * w

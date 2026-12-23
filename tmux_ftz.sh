@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# 역할: 서버에서 비교 채점(eval_ftz_perplexity.py)을 tmux 세션 안에서 실행하고, 다시 접속합니다.
+# 역할: 서버에서 채점을 tmux 세션 안에서 실행하고, 다시 접속합니다.
 #       SSH 연결이 끊겨도 채점은 계속되며, 화면 출력은 logs/ 폴더에도 저장됩니다.
+#       실험은 EXP로 고릅니다: logit_ftz(기본, logit_ftz/eval_ftz_perplexity.py)
+#                             attention_ftz(attention_ftz/eval_attn_ftz.py)
 #
 # 사용법 (프로젝트 폴더에서):
 #   bash tmux_ftz.sh start-all [채점 옵션...]  모든 구간 크기(2K~32K)를 차례로 채점(run_segments.sh) + 비교
 #                                          예) bash tmux_ftz.sh start-all --data dataset_full/prepared_data.json
 #                                          일부만: SIZES="2048 4096" bash tmux_ftz.sh start-all --data ...
+#                                          attention: EXP=attention_ftz bash tmux_ftz.sh start-all --data ...
+#                                          결과: results/<EXP>/N<크기>/ (그림 figures/), N 비교 results/<EXP>/compare_figures/
 #   bash tmux_ftz.sh start [채점 옵션...]   구간 크기 하나만 채점
 #                                          예) bash tmux_ftz.sh start --segment-size 2048 --data dataset_full/prepared_data.json
 #   bash tmux_ftz.sh attach                 실행 중이거나 끝난 세션 화면으로 다시 들어감
@@ -21,6 +25,12 @@ set -euo pipefail
 SESSION="${FTZ_SESSION:-ftz}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG_DIR="$ROOT/logs"
+EXP="${EXP:-logit_ftz}"
+case "$EXP" in
+    logit_ftz)     EVAL="logit_ftz/eval_ftz_perplexity.py" ;;
+    attention_ftz) EVAL="attention_ftz/eval_attn_ftz.py" ;;
+    *) echo "알 수 없는 EXP=$EXP (logit_ftz 또는 attention_ftz)" >&2; exit 2 ;;
+esac
 
 need_tmux() {
     if ! command -v tmux >/dev/null 2>&1; then
@@ -64,19 +74,19 @@ case "${1:-}" in
             args="$(printf '%q ' "$@")"   # 옵션 안의 공백·특수문자를 안전하게 전달
         fi
         if [ "$mode" = "start-all" ]; then
-            # SIZES·STAMP 환경 변수를 세션 안의 명령에도 넘깁니다.
-            env_prefix=""
+            # SIZES·OUT 환경 변수를 세션 안의 명령에도 넘깁니다.
+            env_prefix="EXP=$(printf '%q' "$EXP") "
             if [ -n "${SIZES:-}" ]; then env_prefix+="SIZES=$(printf '%q' "$SIZES") "; fi
-            if [ -n "${STAMP:-}" ]; then env_prefix+="STAMP=$(printf '%q' "$STAMP") "; fi
+            if [ -n "${OUT:-}" ]; then env_prefix+="OUT=$(printf '%q' "$OUT") "; fi
             command="${env_prefix}bash run_segments.sh $args"
         else
-            command="uv run eval_ftz_perplexity.py $args"
+            command="uv run $EVAL $args"
         fi
         # bash를 띄우고 그 안에서 명령을 입력하므로, 채점이 끝나도 화면과 세션이 남습니다.
         tmux new-session -d -s "$SESSION" -c "$ROOT" bash
         tmux send-keys -t "=$SESSION:" \
             "$command 2>&1 | tee $(printf '%q' "$log"); echo; echo \"[끝] 종료 코드 \${PIPESTATUS[0]} (0이면 정상). 로그: $(printf '%q' "$log")\"" C-m
-        echo "세션 '$SESSION'에서 채점을 시작했습니다."
+        echo "세션 '$SESSION'에서 채점을 시작했습니다. (실험: $EXP)"
         echo "  로그 파일: $log"
         echo "  빠져나오기: Ctrl+B 누르고 D  /  다시 들어가기: bash tmux_ftz.sh attach"
         if [ -t 1 ]; then
@@ -91,7 +101,7 @@ case "${1:-}" in
             if [ -n "$log" ]; then
                 echo "  최근 로그: $log  (보기: tail -n 40 \"$log\")" >&2
             fi
-            echo "  결과 폴더: ls -t \"$ROOT/results\"" >&2
+            echo "  결과 폴더: ls \"$ROOT/results/$EXP\"" >&2
             exit 1
         fi
         enter_session
@@ -142,7 +152,7 @@ case "${1:-}" in
         fi
         ;;
     *)
-        sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+        sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
         exit 1
         ;;
 esac

@@ -1,5 +1,6 @@
 # ============================================================================
-# eval_ftz_perplexity.py : 채점의 실행 진입점 (uv run eval_ftz_perplexity.py)
+# eval_ftz_perplexity.py : 채점의 실행 진입점 (for_study 폴더에서 uv run logit_ftz/eval_ftz_perplexity.py)
+#   logit_ftz = 모델 출력 logits의 vocab softmax에만 FTZ를 적용하는 실험 (attention은 그대로 sdpa)
 # ----------------------------------------------------------------------------
 # 하는 일
 #   1. 설정과 시험지(prepared_data.json)를 읽는다.          → eval_setup.py
@@ -19,6 +20,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+import sys
+
+# 상위 폴더(for_study)의 공통 파일(device_utils.py, data.py, ftz_rule.py)을 import할 수 있게 경로에 추가
+_COMMON = str(Path(__file__).resolve().parent.parent)
+if _COMMON not in sys.path:
+    sys.path.insert(0, _COMMON)
+
 from device_utils import resolve_device, resolve_dtype
 from eval_setup import config_warnings, load_prepared, parse_args
 from eval_scoring import score_rows, summarize
@@ -29,7 +37,7 @@ from data import iter_segment_windows
 import time
 import torch
 
-ROOT = Path(__file__).resolve().parent   # 이 파일이 있는 폴더. results/ 기본 위치의 기준
+ROOT = Path(__file__).resolve().parent   # logit_ftz 폴더. 결과 기본 위치 = (상위 폴더)/results/logit_ftz/N<구간 크기>/
 
 
 # ----------------------------------------------------------------------------
@@ -156,8 +164,8 @@ def main() -> None:
     notes = config_warnings(args)
     for note in notes:
         print(f"[주의] {note}")
-    # 결과 폴더는 실행 시각 이름. 이미 있으면 덮어쓰지 않고 멈춘다.
-    output_dir = args.output_dir or ROOT / "results" / f"{started_at:%Y%m%d_%H%M%S}"
+    # 결과 폴더는 results/logit_ftz/N<구간 크기>. 이미 있으면 덮어쓰지 않고 멈춘다.
+    output_dir = args.output_dir or ROOT.parent / "results" / "logit_ftz" / f"N{args.segment_size}"
     if output_dir.exists():
         raise SystemExit(f"결과 폴더가 이미 있습니다. 기존 결과를 보존하려고 멈춥니다: {output_dir}")
 

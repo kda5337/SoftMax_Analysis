@@ -10,13 +10,21 @@
     재정규화(남은 확률을 다시 1로 맞추기)는 이 함수가 하지 않습니다. 호출하는 쪽에서 합니다.
 
 FTZ 끔(비교 기준)도 같은 함수에서 apply_ftz=False로 계산해야, 두 조건의 차이가 FTZ에서만 생깁니다.
-두 FTZ의 판정 규칙은 post_softmax_ftz.py의 ftz 함수를 그대로 씁니다.
+두 FTZ의 판정 규칙은 상위 폴더 ftz_rule.py의 ftz 함수를 그대로 씁니다 (attention_ftz와 공통).
 이것은 소프트웨어로 흉내 낸 FTZ이며, 모델 내부 계산에는 적용하지 않습니다.
 """
 
 from __future__ import annotations
 from dataclasses import dataclass
-from post_softmax_ftz import ftz
+from pathlib import Path
+import sys
+
+# 상위 폴더(for_study)의 공통 파일(ftz_rule.py)을 import할 수 있게 경로에 추가
+_COMMON = str(Path(__file__).resolve().parent.parent)
+if _COMMON not in sys.path:
+    sys.path.insert(0, _COMMON)
+
+from ftz_rule import ftz
 
 import torch
 DTYPE = torch.float16

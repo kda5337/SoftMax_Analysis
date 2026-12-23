@@ -1,6 +1,13 @@
 from __future__ import annotations
 from dataclasses import dataclass
-from post_softmax_ftz import ftz
+from pathlib import Path
+import sys
+
+_COMMON = str(Path(__file__).resolve().parent.parent)
+if _COMMON not in sys.path:
+    sys.path.insert(0, _COMMON)
+
+from ftz_rule import ftz
 
 import torch
 DTYPE = torch.float16

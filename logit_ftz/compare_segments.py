@@ -10,7 +10,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from plot_results import LABELS, REF, fig_ppl_compare, is_ppl_format
+from plot_results import COMPARE, LABELS, REF, fig_ppl_compare, is_ppl_format
 
 
 def load_runs(root: Path) -> list[tuple[Path, dict]]:
@@ -50,7 +50,7 @@ def compare_row(summary: dict) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path, help="run_segments.sh가 만든 results/<stamp> 폴더")
+    parser.add_argument("root", type=Path, help="N별 결과 폴더들이 있는 폴더 (예: results/logit_ftz)")
     parser.add_argument("--dpi", type=int, default=200)
     args = parser.parse_args()
 
@@ -83,9 +83,9 @@ def main() -> None:
 
     print(f"비교한 구간 크기: {[s['settings']['segment_size'] for _, s in runs]}")
     for _, r in compare.iterrows():
-        finite = " | ".join(f"{label} {show(r[f'ppl_finite[{label}]'])}" for label in LABELS)
+        finite = " | ".join(f"{label} {show(r[f'ppl_finite[{label}]'])}" for label in COMPARE)
         print(f"N={int(r['segment_size']):,}: 정답 {int(r['eval_tokens']):,}개 | "
-              f"정확한 PPL {show(r[f'ppl[{REF}]'])} | 유한 정답만 ({int(r['finite_tokens']):,}개) {finite}")
+              f"유한 정답만 ({int(r['finite_tokens']):,}개) {finite}")
     print(f"\n저장: {args.root / 'segment_compare.csv'}, {args.root / 'segments_all.csv'}, {out}")
 
 

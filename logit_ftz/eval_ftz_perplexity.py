@@ -2,6 +2,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+import sys
+
+_COMMON = str(Path(__file__).resolve().parent.parent)
+if _COMMON not in sys.path:
+    sys.path.insert(0, _COMMON)
+
 from device_utils import resolve_device, resolve_dtype
 from eval_setup import config_warnings, load_prepared, parse_args
 from eval_scoring import score_rows, summarize
@@ -59,6 +65,7 @@ def run_segments(model, windows, args) -> ScoreParts:
         for number, window in enumerate(windows, 1):
             batch = window.as_tensors(args.device)
             scored = window.scored_tokens
+
             logits = model(input_ids=batch["input_ids"], use_cache=False,
                            logits_to_keep=scored + 1).logits[0, :-1]
             targets = batch["input_ids"][0, -scored:]
@@ -69,6 +76,7 @@ def run_segments(model, windows, args) -> ScoreParts:
             for begin in range(0, scored, args.chunk):
                 part = slice(begin, begin + args.chunk)
                 parts.add_chunk(score_rows(logits[part], targets[part], args.temperature))
+
             parts.positions.append(positions.cpu())
             parts.segments.append(torch.full((scored,), window.segment, dtype=torch.int64))
             parts.targets.append(targets.cpu())
@@ -92,7 +100,7 @@ def main() -> None:
     notes = config_warnings(args)
     for note in notes:
         print(f"[주의] {note}")
-    output_dir = args.output_dir or ROOT / "results" / f"{started_at:%Y%m%d_%H%M%S}"
+    output_dir = args.output_dir or ROOT.parent / "results" / "logit_ftz" / f"N{args.segment_size}"
     if output_dir.exists():
         raise SystemExit(f"결과 폴더가 이미 있습니다. 기존 결과를 보존하려고 멈춥니다: {output_dir}")
 
@@ -101,6 +109,7 @@ def main() -> None:
     expected = sum(w.scored_tokens for w in windows)
     print(f"구간 크기 N={args.segment_size:,}: 구간 {len(windows)}개 (구간마다 모델 1번 실행), "
           f"정답 {expected:,}개", flush=True)
+
     parts = run_segments(model, windows, args)
 
     positions, segments, targets, nll = parts.finish(expected)

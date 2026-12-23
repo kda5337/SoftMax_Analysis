@@ -6,6 +6,7 @@ import torch
 
 REF, BASE, FTZ = "ref_fp32", "no_ftz", "exp_post_ftz"
 LABELS = (REF, BASE, FTZ)
+COMPARE = (BASE, FTZ)
 PROB_DTYPE = "float16"
 
 
@@ -26,7 +27,7 @@ def score_rows(logits, targets, temperature):
 def ppl_stats(nll, sel):
     count = int(sel.sum())
     finite = sel.clone()
-    for label in LABELS:
+    for label in COMPARE:
         finite &= torch.isfinite(nll[label])
     row = {"scored": count, "finite_tokens": int(finite.sum())}
     for label in LABELS:

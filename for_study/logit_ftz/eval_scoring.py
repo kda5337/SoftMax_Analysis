@@ -6,14 +6,16 @@
 #     - ref_fp32     : FP32 log_softmax. log 상태로 계산해 확률이 0이 되지 않는다 → 정확한 PPL
 #     - no_ftz       : 단계별 FP16 softmax, FTZ 없음. FP16 반올림만 들어간 값
 #     - exp_post_ftz : 같은 FP16 계산 + e_i와 p_i에 FTZ 두 번 (2^-14보다 작은 양수 → 0)
-#   비교: ref_fp32 → no_ftz = FP16 반올림의 영향, no_ftz → exp_post_ftz = FTZ의 영향
+#   비교: no_ftz → exp_post_ftz = FTZ의 영향 (COMPARE = 비교에 쓰는 두 조건)
+#         ref_fp32는 계산·저장만 하고 그림과 화면 비교에서는 뺀다 (LABELS = 저장하는 세 조건)
 #
 # 점수
 #   NLL = -ln p(정답)          : 정답 확률이 낮을수록 크다. p=0이면 무한대(inf).
 #   PPL = exp(NLL 합 / 정답 수) : 낮을수록 좋다. inf가 하나라도 있으면 PPL도 inf.
 #   zero_targets              : p=0이 된 정답 수 (PPL이 inf가 된 이유)
-#   ppl_finite                : 세 조건 모두 p>0인 정답만으로 계산한 PPL
-#                               → inf 없이 세 조건을 "같은 정답들"로 비교하는 값
+#   ppl_finite                : 비교 두 조건(no_ftz, exp_post_ftz) 모두 p>0인 정답만으로 계산한 PPL
+#                               → inf 없이 조건들을 "같은 정답들"로 비교하는 값
+#                               (ref_fp32는 항상 유한하므로 넣든 빼든 정답 집합은 같다)
 #
 # 함수
 #   score_rows()  : logits 여러 행 → 조건별 정답 NLL
@@ -28,7 +30,8 @@ import math
 import torch
 
 REF, BASE, FTZ = "ref_fp32", "no_ftz", "exp_post_ftz"   # 세 조건의 이름. 결과 파일의 열·키 이름에 쓰인다
-LABELS = (REF, BASE, FTZ)
+LABELS = (REF, BASE, FTZ)    # 계산·저장하는 조건 (결과 파일에는 세 조건 모두 들어간다)
+COMPARE = (BASE, FTZ)        # 그림·화면에서 서로 비교하는 조건 (ref_fp32 제외)
 PROB_DTYPE = "float16"   # FP16 softmax 정밀도. FTZ 기준값 tiny(2^-14)도 여기서 정해진다
 
 
@@ -62,15 +65,15 @@ def score_rows(logits, targets, temperature):
 #   구간 하나에도, 전체(모든 정답)에도 같은 함수를 쓴다.
 #   - ppl[조건]          = exp(NLL 합 / 정답 수). 합이 inf이면 None(= 무한대)으로 저장
 #   - zero_targets[조건] = NLL이 inf인 정답 수 (= 정답 확률이 0), zero_rate = 그 비율
-#   - finite_tokens      = 세 조건 모두 NLL이 유한한 정답 수
-#   - ppl_finite[조건]   = 그 finite_tokens개만으로 계산한 PPL (세 조건이 같은 정답 집합을 씀)
+#   - finite_tokens      = 비교 두 조건(COMPARE) 모두 NLL이 유한한 정답 수
+#   - ppl_finite[조건]   = 그 finite_tokens개만으로 계산한 PPL (모든 조건이 같은 정답 집합을 씀)
 #   ※ 분모를 N이 아니라 실제 정답 수로 쓰는 이유: 마지막 남는 구간은 정답이 적다.
 # ----------------------------------------------------------------------------
 def ppl_stats(nll, sel):
     count = int(sel.sum())
     finite = sel.clone()
-    for label in LABELS:
-        finite &= torch.isfinite(nll[label])   # 세 조건 모두 유한한 정답만 남김
+    for label in COMPARE:
+        finite &= torch.isfinite(nll[label])   # 비교 두 조건 모두 유한한 정답만 남김
     row = {"scored": count, "finite_tokens": int(finite.sum())}
     for label in LABELS:
         part = nll[label][sel]
