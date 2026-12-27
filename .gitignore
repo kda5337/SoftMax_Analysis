@@ -1,0 +1,12 @@
+# Python이 실행할 때 자동으로 만드는 파일
+__pycache__/
+*.pyc
+
+# 서버 tmux 실행 로그
+logs/
+
+# 서버의 전체 데이터셋 (크고 다시 만들 수 있음)
+dataset_full/
+
+# 데이터셋 다운로드 중 생기는 잠금 파일
+dataset/cache/**/*.lock
