@@ -24,7 +24,7 @@ from transformers import AutoModelForCausalLM
 from data import iter_segment_windows
 from device_utils import DEVICE_CHOICES, resolve_device, resolve_dtype
 import ftz_attention
-from ftz_attention import CONDITIONS, LABEL_FTZ, LABEL_NOFTZ, NAME_NOFTZ, STATS
+from ftz_attention import CONDITIONS, DEFAULT_CONDITIONS, LABEL_FTZ, LABEL_NOFTZ, NAME_NOFTZ, STATS
 
 
 def parse_args() -> argparse.Namespace:
@@ -53,7 +53,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=cfg.get("seed", 42))
     parser.add_argument("--output-dir", type=Path, default=None,
-                        help="결과 폴더 (기본: results/attention_ftz/N<구간 크기>). 이미 있으면 멈춤")
+                        help="결과 폴더 (기본: 조건에 따라 results/attention_ftz[_단계들]/N<구간 크기>). 이미 있으면 멈춤")
+    parser.add_argument("--conditions", default=",".join(DEFAULT_CONDITIONS),
+                        help=f"실행할 조건, 쉼표 구분, 첫 번째는 noftz. 가능: {', '.join(CONDITIONS)} "
+                             f"(기본: {','.join(DEFAULT_CONDITIONS)})")
     args = parser.parse_args()
     args.cfg = cfg
 
@@ -65,6 +68,16 @@ def parse_args() -> argparse.Namespace:
         parser.error("--segment-size는 2 이상이어야 합니다.")
     if args.max_segments is not None and args.max_segments < 1:
         parser.error("--max-segments는 1 이상이어야 합니다.")
+    keys = [k.strip() for k in args.conditions.split(",") if k.strip()]
+    unknown = [k for k in keys if k not in CONDITIONS]
+    if unknown:
+        parser.error(f"알 수 없는 조건: {unknown}. 가능: {list(CONDITIONS)}")
+    if len(set(keys)) != len(keys):
+        parser.error("--conditions에 같은 조건이 두 번 있습니다.")
+    if len(keys) < 2 or keys[0] != "noftz":
+        parser.error("--conditions의 첫 번째는 noftz(기준)이고, FTZ 조건이 하나 이상 있어야 합니다.")
+    args.condition_keys = keys
+    args.conditions = [CONDITIONS[k] for k in keys]
     args.device_strict = args.device is not None
     args.dtype_from_default = args.dtype is None
     args.device = args.device or cfg.get("device", "auto")
@@ -118,7 +131,7 @@ def fp32_nll(logits, targets, temperature):
 
 
 def run_segments(model, windows, args):
-    nll = {label: [] for label, _ in CONDITIONS}
+    nll = {c.label: [] for c in args.conditions}
     positions, segments, targets_all = [], [], []
     started = time.perf_counter()
     with torch.inference_mode():
@@ -126,21 +139,21 @@ def run_segments(model, windows, args):
             input_ids = torch.tensor([window.input_ids], dtype=torch.long, device=args.device)
             scored = window.scored_tokens
             targets = input_ids[0, -scored:]
-            for label, name in CONDITIONS:
-                model.set_attn_implementation(name)
-                if model.config._attn_implementation != name:
-                    raise RuntimeError(f"attention 구현 전환 실패: {model.config._attn_implementation} != {name}")
+            for c in args.conditions:
+                model.set_attn_implementation(c.name)
+                if model.config._attn_implementation != c.name:
+                    raise RuntimeError(f"attention 구현 전환 실패: {model.config._attn_implementation} != {c.name}")
                 logits = model(input_ids=input_ids, use_cache=False, logits_to_keep=scored + 1).logits[0, :-1]
                 parts = [fp32_nll(logits[b:b + args.chunk], targets[b:b + args.chunk], args.temperature).cpu()
                          for b in range(0, scored, args.chunk)]
-                nll[label].append(torch.cat(parts))
+                nll[c.label].append(torch.cat(parts))
                 del logits
             positions.append(torch.tensor(window.target_positions[1:], dtype=torch.int64))
             segments.append(torch.full((scored,), window.segment, dtype=torch.int64))
             targets_all.append(targets.cpu())
             del input_ids
             elapsed = time.perf_counter() - started
-            print(f"N={args.segment_size} 구간 {number}/{len(windows)} 채점 {scored}개 × 2조건 "
+            print(f"N={args.segment_size} 구간 {number}/{len(windows)} 채점 {scored}개 × {len(args.conditions)}조건 "
                   f"({elapsed:.0f}s, 남은 예상 {elapsed / number * (len(windows) - number):.0f}s)", flush=True)
     if args.device == "cuda":
         torch.cuda.synchronize()
@@ -153,20 +166,32 @@ def ppl(values) -> float:
     return math.exp(values.mean().item())
 
 
-def summarize(nll, positions, segment_ids, windows, model, n):
-    a, b = nll[LABEL_NOFTZ], nll[LABEL_FTZ]
-    overall = {"scored": int(a.numel()), f"ppl[{LABEL_NOFTZ}]": ppl(a), f"ppl[{LABEL_FTZ}]": ppl(b)}
-    overall["ppl_diff"] = overall[f"ppl[{LABEL_FTZ}]"] - overall[f"ppl[{LABEL_NOFTZ}]"]
-    overall["ppl_rel_diff"] = overall["ppl_diff"] / overall[f"ppl[{LABEL_NOFTZ}]"]
-    overall["nll_changed_tokens"] = int((a != b).sum())
+# noftz 대비 각 FTZ 조건의 PPL·차이 (sel로 구간 선택, 기본 전체)
+def compare_fields(nll, labels, sel=slice(None)) -> dict:
+    base = nll[LABEL_NOFTZ][sel]
+    row = {f"ppl[{LABEL_NOFTZ}]": ppl(base)}
+    for label in labels:
+        vals = nll[label][sel]
+        row[f"ppl[{label}]"] = ppl(vals)
+        row[f"ppl_diff[{label}]"] = row[f"ppl[{label}]"] - row[f"ppl[{LABEL_NOFTZ}]"]
+        row[f"ppl_rel_diff[{label}]"] = row[f"ppl_diff[{label}]"] / row[f"ppl[{LABEL_NOFTZ}]"]
+        row[f"nll_changed_tokens[{label}]"] = int((vals != base).sum())
+    if LABEL_FTZ in labels:   # 기존 compare_segments.py·plot_results.py가 읽는 키 (both 기준)
+        for key in ("ppl_diff", "ppl_rel_diff", "nll_changed_tokens"):
+            row[key] = row[f"{key}[{LABEL_FTZ}]"]
+    return row
+
+
+def summarize(nll, positions, segment_ids, windows, model, n, conditions):
+    labels = [c.label for c in conditions[1:]]
+    overall = {"scored": int(nll[LABEL_NOFTZ].numel()), **compare_fields(nll, labels)}
 
     rows = []
     for seg in segment_ids.unique(sorted=True).tolist():
         sel = segment_ids == seg
         row = {"segment": seg, "first_position": int(positions[sel].min()),
                "last_position": int(positions[sel].max()), "scored": int(sel.sum()),
-               f"ppl[{LABEL_NOFTZ}]": ppl(a[sel]), f"ppl[{LABEL_FTZ}]": ppl(b[sel])}
-        row["ppl_diff"] = row[f"ppl[{LABEL_FTZ}]"] - row[f"ppl[{LABEL_NOFTZ}]"]
+               **compare_fields(nll, labels, sel)}
         rows.append(row)
 
     heads = model.config.num_attention_heads
@@ -180,18 +205,20 @@ def summarize(nll, positions, segment_ids, windows, model, n):
     return {"segment_size": n, "overall": overall, "segments": rows, "attention_subnormal": stats}
 
 
-def print_report(table) -> None:
+def print_report(table, conditions) -> None:
     o = table["overall"]
     print(f"\nN={table['segment_size']:,}  정답 {o['scored']:,}개  (logits는 FP32 채점, FTZ 없음)")
-    print(f"  {LABEL_NOFTZ:<11} PPL {o[f'ppl[{LABEL_NOFTZ}]']:.6f}")
-    print(f"  {LABEL_FTZ:<11} PPL {o[f'ppl[{LABEL_FTZ}]']:.6f}")
-    print(f"  차이 (B − A)  {o['ppl_diff']:+.6f} ({o['ppl_rel_diff']:+.4%}), NLL이 달라진 정답 {o['nll_changed_tokens']:,}개")
+    print(f"  {LABEL_NOFTZ:<14} PPL {o[f'ppl[{LABEL_NOFTZ}]']:.6f}  (기준)")
+    for c in conditions[1:]:
+        l = c.label
+        print(f"  {l:<14} PPL {o[f'ppl[{l}]']:.6f}  차이 {o[f'ppl_diff[{l}]']:+.6f} "
+              f"({o[f'ppl_rel_diff[{l}]']:+.4%}), NLL이 달라진 정답 {o[f'nll_changed_tokens[{l}]']:,}개")
     print("attention softmax에서 0 < x < 2^-14 인 값 (층 합계)")
     for label, layers in table["attention_subnormal"].items():
         sub_e = sum(c["sub_exp"] for c in layers.values())
         sub_p = sum(c["sub_prob"] for c in layers.values())
         valid = sum(c["valid_weights"] for c in layers.values())
-        print(f"  {label:<11} e: {sub_e:,} ({sub_e / valid:.4%})   p: {sub_p:,} ({sub_p / valid:.4%})")
+        print(f"  {label:<14} e: {sub_e:,} ({sub_e / valid:.4%})   p: {sub_p:,} ({sub_p / valid:.4%})")
 
 
 def save_results(output_dir: Path, args, model, meta, table, positions, segments, targets, nll,
@@ -201,10 +228,9 @@ def save_results(output_dir: Path, args, model, meta, table, positions, segments
         "settings": {
             "experiment": "attention_ftz",
             "model": args.model, "device": args.device, "model_dtype": args.dtype,
-            "conditions": [label for label, _ in CONDITIONS],
-            "condition_meaning": {LABEL_NOFTZ: "attention softmax FP16, FTZ 끔 (fp16_attn)",
-                                  LABEL_FTZ: "attention softmax FP16, e·p 두 번 FTZ (fp16_attn_ftz)"},
-            "ftz_stages": "both (exp and probability)",
+            "conditions": [c.label for c in args.conditions],
+            "condition_meaning": {c.label: f"{c.meaning} ({c.name})" for c in args.conditions},
+            "ftz_stages": {c.label: c.stages for c in args.conditions},
             "logit_scoring": "FP32 log_softmax (no FP16 softmax, no FTZ on logits)",
             "softmax_dtype": "float16", "temperature": args.temperature,
             "segment_size": args.segment_size, "max_segments": args.max_segments,
@@ -220,7 +246,7 @@ def save_results(output_dir: Path, args, model, meta, table, positions, segments
     pd.DataFrame([{"segment_size": table["segment_size"], **s} for s in table["segments"]]).to_csv(
         output_dir / "segments.csv", index=False, encoding="utf-8")
     pd.DataFrame({"position": positions.numpy(), "segment": segments.numpy(), "target_id": targets.numpy(),
-                  f"nll_{LABEL_NOFTZ}": nll[LABEL_NOFTZ].numpy(), f"nll_{LABEL_FTZ}": nll[LABEL_FTZ].numpy()}
+                  **{f"nll_{c.label}": nll[c.label].numpy() for c in args.conditions}}
                  ).to_parquet(output_dir / "tokens.parquet", index=False)
     env = {"started_at": started_at.isoformat(timespec="seconds"), "seconds": seconds, "command": sys.argv,
            "python": sys.version, "platform": platform.platform(),
@@ -237,6 +263,15 @@ def save_results(output_dir: Path, args, model, meta, table, positions, segments
     print(f"\n저장 폴더: {output_dir}")
 
 
+# 기본 조건이면 기존 폴더, 아니면 FTZ 단계 이름을 붙인 폴더 (예: attention_ftz_exp_prob)
+def default_output_dir(args) -> Path:
+    if tuple(args.condition_keys) == DEFAULT_CONDITIONS:
+        folder = "attention_ftz"
+    else:
+        folder = "attention_ftz_" + "_".join(c.stages for c in args.conditions[1:])
+    return COMMON / "results" / folder / f"N{args.segment_size}"
+
+
 def main() -> None:
     args = parse_args()
     started_at = datetime.now()
@@ -245,7 +280,7 @@ def main() -> None:
     torch.manual_seed(args.seed)
     ftz_attention.configure(attn_chunk=args.attn_chunk)
     ids, meta = load_prepared(args.data, args)
-    output_dir = args.output_dir or COMMON / "results" / "attention_ftz" / f"N{args.segment_size}"
+    output_dir = args.output_dir or default_output_dir(args)
     if output_dir.exists():
         raise SystemExit(f"결과 폴더가 이미 있습니다. 기존 결과를 보존하려고 멈춥니다: {output_dir}")
 
@@ -254,15 +289,17 @@ def main() -> None:
     if args.max_segments is not None:
         windows = windows[:args.max_segments]
     expected = sum(w.scored_tokens for w in windows)
-    print(f"구간 크기 N={args.segment_size:,}: 구간 {len(windows)}개 × 조건 2개 (모델 {2 * len(windows)}번 실행), "
+    n_cond = len(args.conditions)
+    print(f"구간 크기 N={args.segment_size:,}: 구간 {len(windows)}개 × 조건 {n_cond}개 "
+          f"({', '.join(c.label for c in args.conditions)}, 모델 {n_cond * len(windows)}번 실행), "
           f"정답 {expected:,}개", flush=True)
 
     STATS.reset()
     nll, positions, segments, targets, seconds = run_segments(model, windows, args)
     if positions.unique().numel() != positions.numel() or positions.numel() != expected:
         raise RuntimeError("정답 위치가 중복되었거나 누락되었습니다.")
-    table = summarize(nll, positions, segments, windows, model, args.segment_size)
-    print_report(table)
+    table = summarize(nll, positions, segments, windows, model, args.segment_size, args.conditions)
+    print_report(table, args.conditions)
     save_results(output_dir, args, model, meta, table, positions, segments, targets, nll, seconds, started_at)
 
 

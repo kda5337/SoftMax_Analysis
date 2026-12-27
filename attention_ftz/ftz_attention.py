@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import namedtuple
 from functools import partial
 from pathlib import Path
 import sys
@@ -15,9 +16,22 @@ if _COMMON not in sys.path:
 from ftz_rule import subnormal_mask
 
 SOFTMAX_DTYPE = torch.float16
-NAME_NOFTZ, NAME_FTZ = "fp16_attn", "fp16_attn_ftz"
-LABEL_NOFTZ, LABEL_FTZ = "attn_noftz", "attn_ftz"
-CONDITIONS = ((LABEL_NOFTZ, NAME_NOFTZ), (LABEL_FTZ, NAME_FTZ))
+
+# --conditions 이름 → (결과 라벨, 등록 이름, 1차(e) FTZ, 2차(p) FTZ, 단계, 설명)
+Condition = namedtuple("Condition", "label name ftz_exp ftz_prob stages meaning")
+CONDITIONS = {
+    "noftz":    Condition("attn_noftz",    "fp16_attn",          False, False, "none",
+                          "attention softmax FP16, FTZ 끔"),
+    "ftz":      Condition("attn_ftz",      "fp16_attn_ftz",      True,  True,  "both",
+                          "attention softmax FP16, e·p 두 번 FTZ"),
+    "ftz_exp":  Condition("attn_ftz_exp",  "fp16_attn_ftz_exp",  True,  False, "exp",
+                          "attention softmax FP16, 1차(e)만 FTZ. sub_prob는 0이 되지 않고 남은 subnormal p 수"),
+    "ftz_prob": Condition("attn_ftz_prob", "fp16_attn_ftz_prob", False, True,  "prob",
+                          "attention softmax FP16, 2차(p)만 FTZ. sub_exp는 세기만 하고 0으로 바꾸지 않은 수"),
+}
+DEFAULT_CONDITIONS = ("noftz", "ftz")
+NAME_NOFTZ, NAME_FTZ = CONDITIONS["noftz"].name, CONDITIONS["ftz"].name
+LABEL_NOFTZ, LABEL_FTZ = CONDITIONS["noftz"].label, CONDITIONS["ftz"].label
 ATTN_CHUNK = 256
 
 
@@ -51,22 +65,22 @@ def configure(*, attn_chunk: int) -> None:
     ATTN_CHUNK = attn_chunk
 
 
-def fp16_softmax(s: torch.Tensor, apply_ftz: bool):
+def fp16_softmax(s: torch.Tensor, ftz_exp: bool, ftz_prob: bool):
     m = s.amax(dim=-1, keepdim=True)
     e = torch.exp((s - m).to(SOFTMAX_DTYPE))
     sub_exp = subnormal_mask(e)
-    if apply_ftz:
+    if ftz_exp:
         e = e.masked_fill(sub_exp, 0.0)
     total = e.sum(dim=-1, keepdim=True, dtype=torch.float32).to(SOFTMAX_DTYPE)
     p = (e.float() / total.float()).to(SOFTMAX_DTYPE)
     sub_prob = subnormal_mask(p)
-    if apply_ftz:
+    if ftz_prob:
         p = p.masked_fill(sub_prob, 0.0)
     return p, sub_exp, sub_prob
 
 
 def fp16_ftz_attention(module, query, key, value, attention_mask, scaling, dropout=0.0,
-                       *, apply_ftz: bool, label: str, **kwargs):
+                       *, ftz_exp: bool, ftz_prob: bool, label: str, **kwargs):
     if key.shape[2] != query.shape[2]:
         raise RuntimeError("KV cache 사용(query와 key 길이가 다름)은 지원하지 않습니다. use_cache=False로 실행하세요.")
     k = repeat_kv(key, module.num_key_value_groups)
@@ -85,7 +99,7 @@ def fp16_ftz_attention(module, query, key, value, attention_mask, scaling, dropo
             s = s + attention_mask[:, :, begin:end, :end].float()
         rows = cols[begin:end]
         s = s.masked_fill(cols[:end][None, :] > rows[:, None], float("-inf"))
-        p, sub_exp, sub_prob = fp16_softmax(s, apply_ftz)
+        p, sub_exp, sub_prob = fp16_softmax(s, ftz_exp, ftz_prob)
         del s
         sub_exp_total.append(sub_exp.sum())
         sub_prob_total.append(sub_prob.sum())
@@ -97,5 +111,6 @@ def fp16_ftz_attention(module, query, key, value, attention_mask, scaling, dropo
     return out.transpose(1, 2).contiguous(), None
 
 
-AttentionInterface.register(NAME_NOFTZ, partial(fp16_ftz_attention, apply_ftz=False, label=LABEL_NOFTZ))
-AttentionInterface.register(NAME_FTZ, partial(fp16_ftz_attention, apply_ftz=True, label=LABEL_FTZ))
+for _c in CONDITIONS.values():
+    AttentionInterface.register(_c.name, partial(fp16_ftz_attention, ftz_exp=_c.ftz_exp,
+                                                 ftz_prob=_c.ftz_prob, label=_c.label))
