@@ -1,0 +1,28 @@
+{
+  "started_at": "2026-12-28T00:12:42",
+  "seconds": 156.22671920293942,
+  "command": [
+    "attention_ftz/eval_attn_ftz.py",
+    "--segment-size",
+    "8192",
+    "--output-dir",
+    "results/attention_ftz/ftz_each/ftz_exp/N8192",
+    "--data",
+    "dataset_full/prepared_data.json",
+    "--conditions",
+    "noftz,ftz_exp"
+  ],
+  "python": "3.11.18 (main, Dec 15 2026, 20:41:01) [Clang 23.1.3 ]",
+  "platform": "Linux-5.15.0-136-generic-x86_64-with-glibc2.35",
+  "versions": {
+    "torch": "2.14.1+cu126",
+    "transformers": "4.57.6",
+    "torch_cuda": "12.6"
+  },
+  "matmul_allow_tf32": false,
+  "gpu": {
+    "name": "NVIDIA H100 PCIe",
+    "total_memory_gib": 79.1806640625,
+    "peak_memory_allocated_gib": 8.21723985671997
+  }
+}
