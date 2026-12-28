@@ -10,3 +10,8 @@ dataset_full/
 
 # 데이터셋 다운로드 중 생기는 잠금 파일
 dataset/cache/**/*.lock
+
+.env
+
+# attention_ftz_P0: 토큰·층·head별 P0 (조건당 약 780MB, 서버에만 보관)
+results/attention_ftz_P0/**/p0_tokens_*.npy
