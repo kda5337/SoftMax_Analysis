@@ -1,18 +1,3 @@
-# ============================================================================
-# check_attention_p0.py : 본 실험 전에 ftz_attention_p0.py가 올바른지 확인
-#   실행 (프로젝트 폴더에서):
-#     uv run attention_ftz/attention_ftz_P0/check_attention_p0.py                 # 1부만: 가짜 텐서 (CPU 가능, 몇 초)
-#     uv run attention_ftz/attention_ftz_P0/check_attention_p0.py --model-check   # 1부 + 2부: 실제 모델
-# ----------------------------------------------------------------------------
-# 1부 (모델 없이)
-#   ① noftz·prob 모드 출력이 기존 attention_ftz/ftz_attention.py의 fp16_attn·fp16_attn_ftz_prob와 비트 단위로 같다
-#   ② 재정규화: prob 모드 줄 합 ≈ (FTZ 전 합) − P0, prob_rn 모드 줄 합 ≈ 1 (FP16 반올림 수준)
-#   ③ 통계가 서로 맞는다: X 개수 합 = 헤드×L(L+1)/2 (causal 제외), X 분포의 subnormal 수 = sub_prob,
-#      Σ(subnormal X) = ΣP0, 줄 수 = 헤드×L, 줄별 P0(rows) 합 = ΣP0
-#   ④ query 조각 크기를 바꿔도 출력·통계가 같다
-# 2부 (--model-check)
-#   같은 짧은 입력에서 기존 이름과 새 이름의 logits가 같은지 (noftz, prob), prob_rn은 얼마나 다른지
-# ============================================================================
 from __future__ import annotations
 
 import argparse
@@ -20,16 +5,16 @@ import math
 from pathlib import Path
 import sys
 
-HERE = Path(__file__).resolve().parent                  # attention_ftz/attention_ftz_P0
-OLD = HERE.parent                                       # attention_ftz (기존 ftz_attention.py)
-COMMON = HERE.parent.parent                             # 프로젝트 폴더
+HERE = Path(__file__).resolve().parent
+OLD = HERE.parent
+COMMON = HERE.parent.parent
 for p in (COMMON, OLD):
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
 import torch
 
-import ftz_attention as old                             # 기존 함수 (비교 기준)
+import ftz_attention as old
 import ftz_attention_p0 as new
 from ftz_attention_p0 import CONDITIONS, STATS, X_SUB_END, fp16_ftz_attention, fp16_softmax
 
@@ -57,7 +42,7 @@ def run_old(module, q, k, v, ftz_prob, chunk):
 
 
 def causal_scores(heads, length, device):
-    s = torch.randn(1, heads, length, length, device=device) * 6      # 뾰족한 분포 → subnormal 확률이 생김
+    s = torch.randn(1, heads, length, length, device=device) * 6
     cols = torch.arange(length, device=device)
     return s.masked_fill(cols[None, :] > cols[:, None], float("-inf"))
 
@@ -65,7 +50,7 @@ def causal_scores(heads, length, device):
 def unit_check(device: str) -> bool:
     print("=== 1부: 가짜 텐서 (모델 없이) ===")
     torch.manual_seed(0)
-    heads, kv_heads, length, dim = 6, 2, 300, 64          # 300 = 조각 크기의 배수가 아닌 길이
+    heads, kv_heads, length, dim = 6, 2, 300, 64
     module = FakeAttentionModule(heads // kv_heads)
     q = (torch.randn(1, heads, length, dim, device=device) * 3).half()
     k = torch.randn(1, kv_heads, length, dim, device=device).half()
@@ -77,7 +62,6 @@ def unit_check(device: str) -> bool:
         ok &= bool(good)
         print(f"{name} {text} → {'통과' if good else '실패'}")
 
-    # ① 기존 함수와 비트 단위로 같은가
     STATS.reset()
     STATS.keep_rows = True
     out_n = run_new(module, q, k, v, "noftz", 128)
@@ -94,20 +78,18 @@ def unit_check(device: str) -> bool:
            f"noftz = 기존 fp16_attn: {same_n}, prob = 기존 fp16_attn_ftz_prob: {same_p}, "
            f"prob_rn ↔ prob 출력 최대 차이 {ch_r:.2e}")
 
-    # ② 재정규화: 줄 합
     s = causal_scores(heads, length, device)
     p_n, x, _, sub_prob, p0 = fp16_softmax(s, ftz_prob=False, renorm=False)
     p_p, *_ = fp16_softmax(s, ftz_prob=True, renorm=False)
     p_r, *_ = fp16_softmax(s, ftz_prob=True, renorm=True)
     sum_x = x.float().sum(-1)
-    err_p = (p_p.float().sum(-1) - (sum_x - p0)).abs().max().item()     # FTZ 후 합 = FTZ 전 합 − P0
-    err_n = (sum_x - 1).abs().max().item()                              # FTZ 없이도 생기는 FP16 반올림 오차
+    err_p = (p_p.float().sum(-1) - (sum_x - p0)).abs().max().item()
+    err_n = (sum_x - 1).abs().max().item()
     err_r = (p_r.float().sum(-1) - 1).abs().max().item()
     report("②", sub_prob.any() and err_p < 1e-5 and err_r <= err_n + 1e-3,
            f"줄당 subnormal 평균 {sub_prob.sum(-1).float().mean():.1f}개, P0 최대 {p0.max():.2e} | "
            f"prob 합 − (1−P0) 최대 {err_p:.1e} | 합−1 최대: noftz {err_n:.1e}, prob_rn {err_r:.1e}")
 
-    # ③ 통계 일관성 (noftz, chunk 128)
     st = STATS.as_dict()
     c = st[f"{CONDITIONS['noftz'].label}@128"]["0"]
     values = torch.arange(len(c["x_pmf"]), dtype=torch.int16).view(torch.float16).double()
@@ -115,7 +97,7 @@ def unit_check(device: str) -> bool:
     sub_cnt = int(pmf[1:X_SUB_END].sum())
     sub_mass = (pmf[1:X_SUB_END] * values[1:X_SUB_END]).sum().item()
     rows_sum = rows_n[0].double().sum().item()
-    valid = heads * length * (length + 1) // 2                        # causal 자리 제외한 유효 가중치 수
+    valid = heads * length * (length + 1) // 2
     good = (int(pmf.sum()) == valid and sub_cnt == c["sub_prob"]
             and math.isclose(sub_mass, c["p0_sum"], rel_tol=1e-6)
             and c["p0_rows"] == heads * length and rows_n[0].shape == (heads, length)
@@ -125,13 +107,11 @@ def unit_check(device: str) -> bool:
            f"X 개수 {int(pmf.sum()):,} (기대 {valid:,}), subnormal {sub_cnt:,} = sub_prob {c['sub_prob']:,}, "
            f"Σsub X {sub_mass:.6e} vs ΣP0 {c['p0_sum']:.6e}, rows 합 {rows_sum:.6e}")
 
-    # ④ 조각 크기를 바꿔도 같은가
     out_n64 = run_new(module, q, k, v, "noftz", 64)
     out_n1k = run_new(module, q, k, v, "noftz", 1024)
     st = STATS.as_dict()
     lab = CONDITIONS["noftz"].label
     c64, c1k = st[f"{lab}@64"]["0"], st[f"{lab}@1024"]["0"]
-    # 행렬곱 크기가 달라 점수의 마지막 비트가 달라질 수 있으므로 기존 check_attention.py처럼 허용 오차로 비교
     diff_out = max((out_n64.float() - out_n.float()).abs().max().item(),
                    (out_n1k.float() - out_n.float()).abs().max().item())
     diff_sub = max(abs(c64["sub_prob"] - c["sub_prob"]), abs(c1k["sub_prob"] - c["sub_prob"]))

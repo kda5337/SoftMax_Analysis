@@ -1,22 +1,3 @@
-# ============================================================================
-# plot_p0.py : attention_ftz_P0 결과 폴더 하나(구간 크기 N 하나)의 그림
-# ----------------------------------------------------------------------------
-# 채점은 다시 하지 않고 eval_attn_p0.py가 저장한 summary.json, x_pmf.npz만 읽는다
-# (p0_tokens_*.npy는 크기가 커서 그림에 쓰지 않는다).
-#
-# 실행 (프로젝트 폴더에서):
-#   uv run attention_ftz/attention_ftz_P0/plot_p0.py results/attention_ftz_P0/N2048
-#   uv run attention_ftz/attention_ftz_P0/plot_p0.py results/attention_ftz_P0/N2048 --formats png pdf
-# 저장: <결과 폴더>/figures/
-#   fig_ppl_segments : 위 = 구간별 PPL (조건마다 한 선), 아래 = 구간별 PPL 차이 (조건 − noftz)
-#   fig_p0_layer     : 층별 P0 평균(±표준편차)과 최댓값, 층별 P(0 < X < 2^-14)
-#   fig_p0_hist      : P0 분포 (모든 층 합친 조건별 분포 + noftz 층×P0 히트맵)
-#   fig_p0_position  : query 위치별 P0 평균 (모든 층 평균)
-#   fig_x_dist       : X 분포 (FP16 지수 구간별 확률, 2^-14 경계) + 층별 E[X | 0 < X < 2^-14]
-# 그림 안의 글자는 한글 글꼴이 없는 서버에서도 깨지지 않도록 영어로 적는다.
-# ============================================================================
-"""attention_ftz_P0 결과를 그림으로 그립니다."""
-
 from __future__ import annotations
 
 import argparse
@@ -25,7 +6,7 @@ from pathlib import Path
 
 import matplotlib
 
-matplotlib.use("Agg")  # 화면 없는 서버에서도 파일로 저장
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.ticker import MaxNLocator
 import numpy as np
@@ -37,7 +18,7 @@ SUB_LIMIT = 2.0 ** -14
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="attention_ftz_P0 결과를 그림으로 그립니다.")
     parser.add_argument("run", type=Path, help="결과 폴더 (예: results/attention_ftz_P0/N2048)")
     parser.add_argument("--formats", nargs="+", default=["png"], choices=["png", "pdf", "svg"])
     parser.add_argument("--dpi", type=int, default=200)
@@ -61,7 +42,6 @@ def layer_values(summary: dict, label: str, key: str):
     return np.array([int(i) for i in idx]), [layers[i][key] for i in idx]
 
 
-# ----------------------------------------------------------------------------
 def fig_ppl_segments(summary: dict):
     table, labels = summary["results"], summary["settings"]["conditions"]
     segs = table["segments"]
@@ -138,7 +118,6 @@ def fig_p0_hist(summary: dict):
     a.set_ylabel("share of rows (all layers)")
     a.set_title("P0 distribution (rows with P0 = 0 not shown)")
     a.legend(fontsize=8)
-    # noftz 층 × log10(P0) 히트맵 (층마다 줄 수로 나눔)
     idx = sorted(layers_all[NOFTZ], key=int)
     mat = np.array([np.array(layers_all[NOFTZ][i]["p0_hist"]) / layers_all[NOFTZ][i]["p0_rows"] for i in idx])
     im = b.imshow(np.log10(np.maximum(mat, 1e-9)), aspect="auto", origin="lower",
@@ -176,13 +155,13 @@ def fig_p0_position(summary: dict):
 def fig_x_dist(summary: dict, pmf):
     labels = summary["settings"]["conditions"]
     values = pmf["values"].astype(np.float64)
-    _, exp = np.frexp(values)                  # values = m·2^exp, m∈[0.5,1) → floor(log2) = exp-1
-    binade = np.where(values > 0, np.clip(exp - 1, -24, -1), -25)   # -25 = 값 0, 1.0은 -1 구간에 포함
+    _, exp = np.frexp(values)
+    binade = np.where(values > 0, np.clip(exp - 1, -24, -1), -25)
     ks = np.arange(-25, 0)
     fig, (a, b) = plt.subplots(1, 2, figsize=(16, 4.8), gridspec_kw={"width_ratios": [1.4, 1]})
     width = 0.8 / len(labels)
     for j, label in enumerate(labels):
-        cnt = pmf[label].sum(axis=0).astype(np.float64)     # 모든 층 합
+        cnt = pmf[label].sum(axis=0).astype(np.float64)
         prob = np.array([cnt[binade == k].sum() for k in ks]) / cnt.sum()
         t = summary["results"]["layer_stats_total"][label]
         a.bar(ks + (j - (len(labels) - 1) / 2) * width, prob, width=width, color=COLOR[label],

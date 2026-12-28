@@ -15,8 +15,6 @@
 #   fig_x_dist       : X 분포 (FP16 지수 구간별 확률, 2^-14 경계) + 층별 E[X | 0 < X < 2^-14]
 # 그림 안의 글자는 한글 글꼴이 없는 서버에서도 깨지지 않도록 영어로 적는다.
 # ============================================================================
-"""attention_ftz_P0 결과를 그림으로 그립니다."""
-
 # [공부용 설명] 그림 읽는 법
 #   fig_p0_layer    : 어느 층에서 P0가 큰지. 왼쪽 평균, 가운데 최악의 줄, 오른쪽 subnormal X 비율
 #   fig_p0_hist     : P0가 어떤 크기로 퍼져 있는지 (로그 축). 오른쪽 히트맵은 층마다 분포
@@ -43,7 +41,7 @@ SUB_LIMIT = 2.0 ** -14
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="attention_ftz_P0 결과를 그림으로 그립니다.")
     parser.add_argument("run", type=Path, help="결과 폴더 (예: results/attention_ftz_P0/N2048)")
     parser.add_argument("--formats", nargs="+", default=["png"], choices=["png", "pdf", "svg"])
     parser.add_argument("--dpi", type=int, default=200)

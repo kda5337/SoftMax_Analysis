@@ -1,36 +1,3 @@
-# ============================================================================
-# eval_attn_p0.py : 2차 FTZ 손실 P0 + 재정규화 실험의 실행 진입점
-#   실행 (프로젝트 폴더에서):
-#     uv run attention_ftz/attention_ftz_P0/eval_attn_p0.py --segment-size 2048
-#   빠른 시간 측정:
-#     uv run attention_ftz/attention_ftz_P0/eval_attn_p0.py --segment-size 2048 --max-segments 2
-#   토큰별 P0 파일 없이 (용량 절약):
-#     uv run attention_ftz/attention_ftz_P0/eval_attn_p0.py --segment-size 2048 --no-token-p0
-# ----------------------------------------------------------------------------
-# 무엇을 비교하나 (--conditions, 첫 번째는 noftz. 기본 noftz,ftz_prob,ftz_prob_rn)
-#   noftz       (attn_noftz)       : FTZ 끔 (기준). P0 = 2차 FTZ를 켰다면 잃었을 양
-#   ftz_prob    (attn_ftz_prob)    : 2차(p) FTZ만. 줄의 합 = 1 − P0
-#   ftz_prob_rn (attn_ftz_prob_rn) : 2차 FTZ 후 × 1/(1−P0). 줄의 합 = 1
-#   1차(e) FTZ는 모든 모드에서 끔. 계산 정의는 ftz_attention_p0.py.
-#
-# 채점은 attention_ftz/eval_attn_ftz.py와 같다 (logits에는 FTZ 없음, FP32 log_softmax).
-#   noftz와 ftz_prob의 PPL은 기존 results/attention_ftz/ftz_each/ftz_p/N<크기>/ 결과와 같아야 한다.
-#
-# 결과: results/attention_ftz_P0/N<구간 크기>/
-#   summary.json          설정, PPL, 층별 통계 (sub_prob, P0 통계, X 분포 요약)
-#   segments.csv          구간별 PPL
-#   tokens.parquet        정답 토큰별 NLL (position, segment, target_id, nll_<조건>)
-#   p0_tokens_<조건>.npy  토큰·층·head별 P0, float32 [정답 토큰 수, 층 28, head 24]
-#                         행 순서 = tokens.parquet. 값 = 그 정답 토큰을 예측한 위치(바로 앞 query)의 P0
-#                         N=전체 기준 조건당 약 780MB → .gitignore (서버에만 보관)
-#   x_pmf.npz             X의 정확한 분포: values[15361] = FP16 값, <조건>[층, 15361] = 개수
-#                         (causal로 가려진 자리는 빠져 있다 → 합 = 유효 가중치 수)
-#   environment.json      실행 환경
-#   그림은 plot_p0.py (run_p0.sh가 자동 실행)
-#
-# 결과 폴더는 시작할 때 만든다 (p0_tokens를 구간마다 바로 파일에 쓰기 때문).
-#   중간에 실패하면 폴더가 남으므로, 지운 뒤 다시 실행한다.
-# ============================================================================
 from __future__ import annotations
 
 import argparse
@@ -43,8 +10,8 @@ import platform
 import sys
 import time
 
-ROOT = Path(__file__).resolve().parent          # attention_ftz/attention_ftz_P0 폴더
-COMMON = ROOT.parent.parent                     # 프로젝트 폴더 (config.yaml, data.py, dataset/, results/)
+ROOT = Path(__file__).resolve().parent
+COMMON = ROOT.parent.parent
 if str(COMMON) not in sys.path:
     sys.path.insert(0, str(COMMON))
 
@@ -63,13 +30,10 @@ from ftz_attention_p0 import (CONDITIONS, DEFAULT_CONDITIONS, LABEL_NOFTZ, NAME_
 
 EXPERIMENT = "attention_ftz_p0"
 RESULTS_FOLDER = "attention_ftz_P0"
-X_VALUES = torch.arange(X_BINS, dtype=torch.int16).view(torch.float16).double()   # 비트 패턴 → FP16 값
+X_VALUES = torch.arange(X_BINS, dtype=torch.int16).view(torch.float16).double()
 P0_EDGES = torch.linspace(P0_LOG_MIN, P0_LOG_MAX, P0_BINS + 1, dtype=torch.float64)
 
 
-# ----------------------------------------------------------------------------
-# parse_args : 명령줄 > config.yaml > 코드 기본값
-# ----------------------------------------------------------------------------
 def parse_args() -> argparse.Namespace:
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--config", type=Path, default=COMMON / "config.yaml")
@@ -129,9 +93,6 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-# ----------------------------------------------------------------------------
-# load_prepared : 시험지 읽기 + 검증 (eval_attn_ftz.py와 같은 검사)
-# ----------------------------------------------------------------------------
 def load_prepared(path: Path, args) -> tuple[list[int], dict]:
     if not path.exists():
         raise SystemExit(f"시험지가 없습니다: {path}\n"
@@ -152,9 +113,6 @@ def load_prepared(path: Path, args) -> tuple[list[int], dict]:
     return ids, meta
 
 
-# ----------------------------------------------------------------------------
-# load_model : 처음부터 noftz 이름으로 불러온다 (sdpa를 거치지 않음)
-# ----------------------------------------------------------------------------
 def load_model(args, ids):
     print(f"모델 로딩: {args.model} (device={args.device}, dtype={args.dtype}, attention={NAME_NOFTZ})", flush=True)
     model = AutoModelForCausalLM.from_pretrained(
@@ -174,17 +132,11 @@ def load_model(args, ids):
     return model
 
 
-# ----------------------------------------------------------------------------
-# fp32_nll : logits 여러 줄 → 정답 NLL (FP32 log_softmax, FTZ 없음)
-# ----------------------------------------------------------------------------
 def fp32_nll(logits, targets, temperature):
     z = logits.float() / temperature
     return (torch.logsumexp(z, dim=-1) - z.gather(-1, targets.unsqueeze(-1)).squeeze(-1)).double()
 
 
-# ----------------------------------------------------------------------------
-# open_p0_files : 조건마다 토큰·층·head별 P0 파일을 미리 만든다 (구간마다 바로 씀, RAM에 다 올리지 않음)
-# ----------------------------------------------------------------------------
 def open_p0_files(output_dir: Path, args, model, tokens: int) -> dict:
     shape = (tokens, model.config.num_hidden_layers, model.config.num_attention_heads)
     gib = np.prod(shape) * 4 / 1024**3
@@ -194,10 +146,6 @@ def open_p0_files(output_dir: Path, args, model, tokens: int) -> dict:
             for c in args.conditions}
 
 
-# ----------------------------------------------------------------------------
-# run_segments : 구간마다 선택한 조건들로 모델을 한 번씩 실행하고 FP32로 채점
-#   p0_files가 있으면 forward마다 층별 [head, L] P0를 꺼내 정답 토큰 줄만 파일에 쓴다.
-# ----------------------------------------------------------------------------
 def run_segments(model, windows, args, p0_files):
     nll = {c.label: [] for c in args.conditions}
     positions, segments, targets_all = [], [], []
@@ -210,12 +158,11 @@ def run_segments(model, windows, args, p0_files):
             length = len(window.input_ids)
             input_ids = torch.tensor([window.input_ids], dtype=torch.long, device=args.device)
             scored = window.scored_tokens
-            targets = input_ids[0, -scored:]                     # 정답 = 실제 문서의 다음 토큰
+            targets = input_ids[0, -scored:]
             for c in args.conditions:
-                model.set_attn_implementation(c.name)            # 28층 attention이 이 이름의 함수로 계산됨
+                model.set_attn_implementation(c.name)
                 if model.config._attn_implementation != c.name:
                     raise RuntimeError(f"attention 구현 전환 실패: {model.config._attn_implementation} != {c.name}")
-                # 위치 i의 logits는 토큰 i+1을 예측 → 끝 1개(구간 밖 예측)를 버려 정답 scored개와 줄을 맞춤
                 logits = model(input_ids=input_ids, use_cache=False, logits_to_keep=scored + 1).logits[0, :-1]
                 parts = [fp32_nll(logits[b:b + args.chunk], targets[b:b + args.chunk], args.temperature).cpu()
                          for b in range(0, scored, args.chunk)]
@@ -225,8 +172,7 @@ def run_segments(model, windows, args, p0_files):
                     rows = STATS.take_rows()
                     if sorted(rows) != list(range(n_layers)):
                         raise RuntimeError(f"층별 P0가 {len(rows)}개 층에서만 왔습니다 (기대 {n_layers}).")
-                    block = torch.stack([rows[layer] for layer in range(n_layers)])   # [층, head, L]
-                    # 정답 토큰 j(구간 안 위치)를 예측한 query = 위치 j−1 → logits와 같은 줄
+                    block = torch.stack([rows[layer] for layer in range(n_layers)])
                     block = block[:, :, length - 1 - scored:length - 1]
                     p0_files[c.label][offset:offset + scored] = block.permute(2, 0, 1).cpu().numpy()
                     del rows, block
@@ -246,14 +192,10 @@ def run_segments(model, windows, args, p0_files):
             torch.cat(segments), torch.cat(targets_all), seconds)
 
 
-# ----------------------------------------------------------------------------
-# summarize : PPL 비교 + 층별 P0 통계 + X 분포 요약
-# ----------------------------------------------------------------------------
 def ppl(values) -> float:
     return math.exp(values.mean().item())
 
 
-# compare_fields : noftz 대비 각 FTZ 조건의 PPL·차이 (sel로 구간 선택, 기본 전체)
 def compare_fields(nll, labels, sel=slice(None)) -> dict:
     base = nll[LABEL_NOFTZ][sel]
     row = {f"ppl[{LABEL_NOFTZ}]": ppl(base)}
@@ -266,7 +208,6 @@ def compare_fields(nll, labels, sel=slice(None)) -> dict:
     return row
 
 
-# x_summary : X의 개수 배열(causal 자리 뺀 것) → 평균, 분산, 분위수, subnormal 비율·조건부 평균
 def x_summary(cnt: torch.Tensor) -> dict:
     total = cnt.sum().item()
     prob = cnt / total
@@ -287,12 +228,11 @@ def x_summary(cnt: torch.Tensor) -> dict:
             "x_q999": quantile(0.999)}
 
 
-# p0_summary : 누적값 → P0 평균, 표준편차, 최댓값, 0인 줄 비율, 분위수(히스토그램 구간 위 경계로 근사)
 def p0_summary(c: dict) -> dict:
     n = c["p0_rows"]
     mean = c["p0_sum"] / n
     hist = c["p0_hist"]
-    outside = n - c["p0_zero"] - sum(hist)       # 범위 밖 양수 P0 (이론상 0)
+    outside = n - c["p0_zero"] - sum(hist)
 
     def quantile(a: float) -> float:
         target, acc = a * n, c["p0_zero"]
@@ -321,15 +261,13 @@ def summarize(nll, positions, segment_ids, windows, model, n, conditions):
                      "last_position": int(positions[sel].max()), "scored": int(sel.sum()),
                      **compare_fields(nll, labels, sel)})
 
-    # 층마다: 유효 가중치 = 헤드 × Σ L(L+1)/2, 줄 수 = 헤드 × Σ L
-    #   (x_pmf에서 causal 자리는 ftz_attention_p0.chunk_stats가 이미 뺐다)
     heads = model.config.num_attention_heads
     lengths = [len(w.input_ids) for w in windows]
     valid = heads * sum(L * (L + 1) // 2 for L in lengths)
     n_rows = heads * sum(lengths)
 
     stats = STATS.as_dict()
-    x_pmf = {}                                   # {조건: [층, X_BINS]} → x_pmf.npz (summary.json에는 넣지 않음)
+    x_pmf = {}
     totals = {}
     for label, layers in stats.items():
         pmfs = []
@@ -345,7 +283,6 @@ def summarize(nll, positions, segment_ids, windows, model, n, conditions):
             c.update(p0_summary(c))
         x_pmf[label] = torch.stack(pmfs).numpy().astype(np.int64)
 
-        # 모든 층 합계
         allc = list(layers.values())
         p0_sum = sum(c["p0_sum"] for c in allc)
         p0_rows = sum(c["p0_rows"] for c in allc)
